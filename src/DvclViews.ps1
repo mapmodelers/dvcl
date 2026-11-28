@@ -52,7 +52,7 @@ function New-CommitView([string]$key) {
     $list.Dock = 'Fill'; $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $false; $list.HideSelection = $false; $list.ShowItemToolTips = $true; $list.Tag = $key
     foreach ($c in @(@('Commit', 70), @('Date', 120), @('Author', 120), @('Workspace', 150), @('Description', 520))) { [void]$list.Columns.Add($c[0], $c[1]) }
     $files = New-Object System.Windows.Forms.ListView
-    $files.Dock = 'Fill'; $files.View = 'Details'; $files.FullRowSelect = $true; $files.MultiSelect = $false; $files.HideSelection = $false; $files.SmallImageList = $icons; $files.Tag = $key
+    $files.ShowItemToolTips = $false; $files.Dock = 'Fill'; $files.View = 'Details'; $files.FullRowSelect = $true; $files.MultiSelect = $false; $files.HideSelection = $false; $files.SmallImageList = $icons; $files.Tag = $key
     [void]$files.Columns.Add('Files of the selected commit', 900)
     foreach ($lv in @($list, $files)) {
         $lv.OwnerDraw = $true
@@ -75,6 +75,10 @@ function New-CommitView([string]$key) {
     $info.Add_LinkClicked({ param($s, $e) Do-GetLatest })
     $list.Add_SelectedIndexChanged({ param($s, $e) if ($s.SelectedItems.Count -eq 1 -and $s.SelectedItems[0].Tag) { Load-Files $s.Tag $s.SelectedItems[0].Tag.Id } })
     $list.Add_MouseUp({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-CommitMenu $s $e.Location } })
+    # the hover card (after a moment, like the trees): what the commit did, then the file as it is now
+    $files.Add_ItemMouseHover({ param($s, $e) if ($e.Item -and $e.Item.Tag) { Card-Arm $s $e.Item ([string]$e.Item.Tag) ([string]$e.Item.ToolTipText) } })
+    $files.Add_MouseMove({ param($s, $e) if ($script:CardFor -and $script:CardFor.Ctl -eq $s -and (Card-Under $s) -ne $script:CardFor.Obj) { Card-Hide } })
+    $files.Add_MouseLeave({ Card-Hide }); $files.Add_MouseDown({ Card-Hide })
     $files.Add_MouseUp({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-FileMenu $s $e.Location } })
     $files.Add_DoubleClick({ param($s, $e) $p = View-SelFile $s; if ($p) { Navigate-Tree 'depot' $p } })
     $files.Add_SelectedIndexChanged({ param($s, $e) if ($s.Tag -eq 'submitted') { $p = View-SelFile $s; if ($p) { History-Follow $p } } })
@@ -194,6 +198,8 @@ function Fill-Files($v, $res) {
     foreach ($fi in @($res.Files)) {
         $it = New-Object System.Windows.Forms.ListViewItem($fi.Path)
         $it.ImageKey = 'file-' + $fi.Kind; $it.ForeColor = $colKind[$fi.Kind]; $it.Tag = $fi.Path
+        # hover: the file as it stands now in this workspace (state, changelist, lock, newer, shelved)
+        $it.ToolTipText = 'In this commit: ' + @{ 'A' = 'added'; 'M' = 'modified'; 'D' = 'deleted'; 'R' = 'renamed' }[[string]$fi.Kind] + "`r`nNow: "
         # history of one file: that file first, in bold
         if ($hp -and ($fi.Path -ieq $hp)) { $it.Font = $fontBold; [void]$v.Files.Items.Insert(0, $it) } else { [void]$v.Files.Items.Add($it) }
     }

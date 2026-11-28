@@ -209,6 +209,8 @@ function Run-SelfTest {
         $tr = Add-WsTrailer "station roof`nsecond line"; $sp = Split-WsTrailer $tr
         $script:WsName = ''; $tr0 = Add-WsTrailer 'plain'; $script:WsName = $wsKeep
         T "submit: description gets this workspace's [ws: ...] line (none when unknown)" ($tr.EndsWith('[ws: Town @ PC1]') -and $sp[0] -eq "station roof`nsecond line" -and $sp[1] -eq 'Town @ PC1' -and $tr0 -eq 'plain')
+        $pl = @(Parse-Locks @('No active locks')); $pl2 = @(Parse-Locks @('Locks:', '  Game/Maps/Town.umap  locked by sam (2026-11-28)', '  "Game/My Folder/a.uasset" (al)'))
+        T "locks: dv lock lines -> path + who" ($pl.Count -eq 0 -and $pl2.Count -eq 2 -and $pl2[0].Path -eq 'Game/Maps/Town.umap' -and $pl2[0].Who -eq 'sam' -and $pl2[1].Who -eq 'al') (($pl2 | ForEach-Object { $_.Path + '=' + $_.Who }) -join ' | ')
         T "log: one line per commit" ($lo.Count -eq 2 -and $lo[0].Desc -eq 'fix lights' -and $lo[1].Desc -eq 'first' -and $lo[1].Num -eq 8)
         $sf = @(Parse-ShowFiles @('commit dv.commit.52', "`tA new bench", '    M lamp fix', "M`tGame/Content/A.uasset", "A`tGame/B.umap", "R`tGame/old.txt`tGame/new.txt", 'D  Game/C.ini', 'Modified: Game/D.ini'))
         T "show: changed files parsed" ($sf.Count -eq 5 -and $sf[0].Kind -eq 'M' -and $sf[2].Path -eq 'Game/new.txt' -and $sf[3].Kind -eq 'D' -and $sf[4].Path -eq 'Game/D.ini')

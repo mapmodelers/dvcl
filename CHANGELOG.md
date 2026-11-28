@@ -2,6 +2,12 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.39.0 - 2026-11-28
+
+- File state everywhere (Local, Depot, Changelists, commit files): grey icons with a soft badge for the change (new, modified, deleted, renamed, conflict) and C = in a changelist with no change (same as depot), plus small marks: padlock = locked, amber arrow = newer on the branch (Get latest), box = shelved.
+- Rest the mouse ~1 s on a file (not on every pass; it hides as soon as the mouse moves on): a card with its state, changelist ([branch]), lock and who, the newer commit on the branch (who, when, what), the shelves holding it, its last commit and its size / date on disk. Commit file lists show the file as it stands now.
+- Locks are read in the background (at start, every 10 minutes, after a lock change) and kept for offline; newer files are listed in the background when the branch has new commits.
+
 ## 0.38.0 - 2026-11-28
 
 - Offline record: `dvcl record` (window: Tools > Refresh offline record) takes it again from Diversion, online for this only; stay offline stays on. `dvcl status` and the window warn when the record was taken at another commit than the workspace's (false changes in the list).

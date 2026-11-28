@@ -265,7 +265,7 @@ function New-Head([string]$text, [string]$tip) {
 }
 function New-BrowseTree {
     $t = New-Object System.Windows.Forms.TreeView
-    $t.Dock = 'Fill'; $t.HideSelection = $false; $t.FullRowSelect = $true; $t.ItemHeight = 20; $t.Font = $fontUi; $t.ShowNodeToolTips = $true
+    $t.Dock = 'Fill'; $t.HideSelection = $false; $t.FullRowSelect = $true; $t.ItemHeight = 20; $t.Font = $fontUi; $t.ShowNodeToolTips = $false
     return $t
 }
 # Path bar: editable path (Enter = go to it) + Copy + Explorer. Controls carry their tree kind in Tag.
@@ -294,6 +294,7 @@ $main.Panel1.Controls.Add($trees)
 $icons = New-Object System.Windows.Forms.ImageList
 $icons.ImageSize = New-Object System.Drawing.Size(16, 16); $icons.ColorDepth = 'Depth32Bit'
 $script:BadgeColor = @{
+    'C' = [System.Drawing.Color]::FromArgb(140, 140, 140)
     # soft, not vivid: the badge says the state, the icons stay grey
     'A' = [System.Drawing.Color]::FromArgb(96, 166, 112); 'M' = [System.Drawing.Color]::FromArgb(92, 138, 196)
     'D' = [System.Drawing.Color]::FromArgb(196, 102, 102); 'R' = [System.Drawing.Color]::FromArgb(200, 150, 86)
@@ -340,6 +341,7 @@ function New-Icon([string]$base, [string]$badge, $fill = $null) {
             'D' { $g.DrawLine($w, 9.5, 9.5, 13.5, 13.5); $g.DrawLine($w, 13.5, 9.5, 9.5, 13.5) }
             'R' { $g.DrawLine($w, 9, 11.5, 14, 11.5); $g.DrawLine($w, 12, 9.5, 14, 11.5); $g.DrawLine($w, 12, 13.5, 14, 11.5) }
             '!' { $g.DrawLine($w, 11.5, 8.5, 11.5, 12); $g.FillRectangle([System.Drawing.Brushes]::White, 11, 13, 1.6, 1.6) }
+            'C' { $g.DrawLine($w, 9, 11.8, 10.9, 13.6); $g.DrawLine($w, 10.9, 13.6, 14.2, 9.4) }
         }
     }
     $g.Dispose()
@@ -348,7 +350,34 @@ function New-Icon([string]$base, [string]$badge, $fill = $null) {
 $icons.Images.Add('none', (New-Object System.Drawing.Bitmap(16, 16)))
 foreach ($b in 'file', 'folder', 'folderoff', 'cl', 'cldef', 'shelf') { $icons.Images.Add($b, (New-Icon $b '')) }
 $icons.Images.Add('stale', (New-Icon 'faded' ''))
-foreach ($k in 'A', 'M', 'D', 'R', '!', '?') { $icons.Images.Add(('file-' + $k), (New-Icon 'file' $k)); $icons.Images.Add(('folder-' + $k), (New-Icon 'folder' $k)) }
+foreach ($k in 'A', 'M', 'D', 'R', '!', '?', 'C') { $icons.Images.Add(('file-' + $k), (New-Icon 'file' $k)); $icons.Images.Add(('folder-' + $k), (New-Icon 'folder' $k)) }
+# Small marks over a file icon: L = locked (top left padlock), O = newer on the branch (top right amber
+# arrow), S = shelved (bottom left box). Made on demand, kept in the icon list.
+function Add-Overlays($bmp, [string]$flags) {
+    $g = [System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode = 'AntiAlias'
+    if ($flags.Contains('L')) {
+        $c = [System.Drawing.Color]::FromArgb(110, 110, 110)
+        $g.FillRectangle((New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(235, 235, 235))), 0, 2, 7, 7)
+        $g.DrawArc((New-Object System.Drawing.Pen($c, 1.3)), 1.5, 0.5, 4, 5, 180, 180)
+        $g.FillRectangle((New-Object System.Drawing.SolidBrush($c)), 0.5, 3.5, 6, 4.5)
+    }
+    if ($flags.Contains('O')) {
+        $a = [System.Drawing.Color]::FromArgb(205, 160, 70)
+        $pts = [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF(10.5, 0.5)), (New-Object System.Drawing.PointF(15.5, 0.5)), (New-Object System.Drawing.PointF(13, 5.5)))
+        $g.FillPolygon((New-Object System.Drawing.SolidBrush($a)), $pts)
+    }
+    if ($flags.Contains('S')) { $g.FillRectangle((New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(150, 128, 92))), 0, 11, 5, 5); $g.DrawLine([System.Drawing.Pens]::White, 1, 13, 4, 13) }
+    $g.Dispose()
+}
+function State-IconKey([bool]$isDir, [string]$k, [string]$flags) {
+    $base = $(if ($isDir) { 'folder' } else { 'file' })
+    $key = $(if ($k) { $base + '-' + $k } else { $base })
+    if (-not $flags) { return $key }
+    $full = $key + '+' + $flags
+    if (-not $icons.Images.ContainsKey($full)) { $bmp = New-Icon $base $k; Add-Overlays $bmp $flags; $icons.Images.Add($full, $bmp) }
+    return $full
+}
+foreach ($fl in 'L', 'O', 'S') { [void](State-IconKey $false '' $fl) }
 # Local / Depot trees exist before the icons: attach the list here
 $tvLocal.ImageList = $icons; $tvDepot.ImageList = $icons
 function Set-Icon($node, [string]$key) { $node.ImageKey = $key; $node.SelectedImageKey = $key }
@@ -371,10 +400,10 @@ $tv = New-Object System.Windows.Forms.TreeView
 $tv.Dock = 'Fill'; $tv.CheckBoxes = $false; $tv.HideSelection = $false; $tv.FullRowSelect = $false; $tv.DrawMode = 'OwnerDrawText'
 # Multi-selection like Explorer (click, Ctrl+click, Shift+click, Ctrl+A): selected file paths
 $script:Sel = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-$tv.ShowLines = $true; $tv.AllowDrop = $true; $tv.ItemHeight = 22; $tv.ImageList = $icons; $tv.ShowNodeToolTips = $true
+$tv.ShowLines = $true; $tv.AllowDrop = $true; $tv.ItemHeight = 22; $tv.ImageList = $icons; $tv.ShowNodeToolTips = $false
 $tv.Font = $fontBold   # changelist rows bold; file rows set back to regular (avoids clipped bold text)
 # Icon legend: shown when hovering the Changelists tab (no header row)
-$script:Legend = @(@('file-A', 'added'), @('file-M', 'modified'), @('file-D', 'deleted'), @('file-R', 'renamed'), @('file-!', 'conflict'), @('folder-M', 'OFPA files of a level'), @('stale', 'not pending any more'), @('shelf', 'shelved files'))
+$script:Legend = @(@('file-A', 'added'), @('file-M', 'modified'), @('file-D', 'deleted'), @('file-R', 'renamed'), @('file-!', 'conflict'), @('folder-M', 'OFPA files of a level'), @('file-C', 'in a changelist, no change (same as depot)'), @('file+L', 'locked'), @('file+O', 'newer on the branch: Get latest'), @('file+S', 'shelved'), @('shelf', 'shelved files'))
 $script:LegendTip = New-Object System.Windows.Forms.ToolTip
 $script:LegendTip.OwnerDraw = $true; $script:LegendTip.InitialDelay = 300; $script:LegendTip.AutoPopDelay = 15000
 $script:LegendTip.Add_Popup({ param($s, $e) $e.ToolTipSize = New-Object System.Drawing.Size(230, (12 + 20 * $script:Legend.Count)) })
@@ -781,7 +810,8 @@ function Build-Tree {
     $keepSel = $null; if ($tv.SelectedNode -and $tv.SelectedNode.Tag) { $t = $tv.SelectedNode.Tag; $keepSel = [string]$t.Type + '|' + $(if ($t.Type -eq 'file') { $t.Item.Path } elseif ($t.Type -eq 'cl') { $t.Name } else { [string]$t.Path + [string]$t.Cl }) }
     $script:InBuild = $true; $tv.BeginUpdate()
     $tv.Nodes.Clear()
-    $set = Pending-Set $script:Pending; $own = Owner-Index; $tPrep = $bsw.Elapsed.TotalMilliseconds
+    $set = Pending-Set $script:Pending; $own = Owner-Index; $script:OwnIdx = $own; Rebuild-ShelvedIdx; $tPrep = $bsw.Elapsed.TotalMilliseconds
+    $marks = ($script:LockIdx.Count + $script:IncomingIdx.Count + $script:ShelvedIdx.Count) -gt 0
     # grouped by branch: default, the changelists of the branch the workspace is on, then the other
     # branches' ones (by branch name), each group by number
     $cur = [string]$script:Branch
@@ -830,6 +860,7 @@ function Build-Tree {
             $ik = 'file-' + $k; if ($leaf.IndexOf('.') -lt 0 -and [System.IO.Directory]::Exists([System.IO.Path]::Combine($script:Root, $pp.Replace('/', '\')))) { $ik = 'folder-' + $k }
             $f = [System.Windows.Forms.TreeNode]::new($(if ($dir) { $leaf + '   ' + $dir } else { $leaf }))
             $f.Tag = [pscustomobject]@{ Type = 'file'; Item = $p; Cl = $name; Main = $leaf; Sub = $dir }
+            if ($marks) { $fs = File-State $pp; if ($fs.Flags) { $ik = State-IconKey $ik.StartsWith('folder') $k $fs.Flags } }
             $f.ToolTipText = $pp; $f.ForeColor = $colKind[$k]; $f.ImageKey = $ik; $f.SelectedImageKey = $ik; $f.NodeFont = $fontUi
             $batch.Add($f)
         }
@@ -847,8 +878,8 @@ function Build-Tree {
         foreach ($sp in $stale) {
             $f = [System.Windows.Forms.TreeNode]::new($sp)
             $f.Tag = [pscustomobject]@{ Type = 'stale'; Path = $sp; Cl = $name }
-            Set-Row $f (Path-Leaf $sp) ((Path-Dir $sp) + '   not pending'); $f.ToolTipText = $sp + "`r`nNot pending any more (submitted or reverted elsewhere): right-click > Remove"
-            Set-Icon $f 'stale'
+            Set-Row $f (Path-Leaf $sp) ((Path-Dir $sp) + '   no change'); $f.ToolTipText = $sp + "`r`nIn this changelist, no change (same as depot): submitted, reverted or saved unchanged. Right-click > Remove"
+            $sst = File-State $sp; Set-Icon $f (State-IconKey $false 'C' $sst.Flags)
             $f.ForeColor = $script:Pal.Stale
             $f.NodeFont = $fontUi
             [void]$n.Nodes.Add($f)
@@ -1224,6 +1255,7 @@ function Set-BranchInfo {
     if ($tv.BackColor.ToArgb() -ne $script:Pal.Input.ToArgb()) { $tv.BackColor = $script:Pal.Input; $tv.Invalidate() }
     if ($script:BrRowsShown) { Show-BranchRows }
     $branchLbl.ForeColor = $(if ($h -like '*NEW COMMITS*') { $script:Pal.Link } else { $script:Pal.Fore })
+    if ($h -eq 'NEW COMMITS') { Start-Incoming }
 }
 
 # ---------------------------------------------------------------- refresh
@@ -1401,6 +1433,9 @@ function Show-Pending($st, [bool]$unreachable) {
     $script:Pending = $st.Files
     $script:Paused = $script:Offline
     $script:WsCommit = $st.Commit
+    # file marks (locks, newer on the branch): last known at once, locks read again in the background
+    Load-StateCaches; if ($script:IncomingFor -and -not $script:IncomingFor.StartsWith([string]$st.Commit + '|')) { $script:IncomingIdx = @{}; $script:IncomingFor = '' }
+    Start-Locks
     $script:PendingByPath = @{}
     foreach ($p in $st.Files) { $script:PendingByPath[$p.Path] = $p }
     # the branch first: the changelist rows show it ([branch]) and are grouped by it
@@ -1803,7 +1838,7 @@ function Do-GetLatest {
         if ($clash.Count -and -not (Ask-YesNo ([string]$clash.Count + " incoming file(s) also have your own changes:`r`n" + ((@($clash) | Select-Object -First 8) -join "`r`n") + $(if ($clash.Count -gt 8) { "`r`n..." } else { '' }) + "`r`n`r`nDiversion merges them or marks them as conflicts. To be safe, shelve them first.`r`n`r`nGet latest anyway?") 'Get latest')) { return }
         if (-not (Ue-Prepare $script:Incoming 'Get latest')) { return }
         try {
-            Run-Busy { Get-Latest; Say ("Got " + $script:Incoming.Count + " changed file(s). Your pending changes were kept.") 'Gray'; Refresh-Record } 'Getting latest'
+            Run-Busy { Get-Latest; Say ("Got " + $script:Incoming.Count + " changed file(s). Your pending changes were kept.") 'Gray'; Refresh-Record; $script:IncomingIdx = @{}; $script:IncomingFor = '' } 'Getting latest'
         } finally { Ue-Finish $script:Incoming }
     } finally { Back-Offline }
     Refresh-All
@@ -1917,6 +1952,7 @@ function Do-Lock([string[]]$paths, [bool]$on) {
     if ($paths.Count -eq 0) { return }
     if (-not (Ensure-Online 'Locking')) { Back-Offline; return }
     try { Run-Busy { Lock-Paths $paths $on } } finally { Back-Offline; if ($script:WasBack) { Refresh-All } }
+    Start-Locks $true
 }
 
 function Do-ShowLocks {
@@ -2044,6 +2080,163 @@ function Do-Recover {
 
 # ---------------------------------------------------------------- Local / Depot trees
 $script:PendingByPath = @{}
+# ---------------------------------------------------------------- file state (icons + hover card, every view)
+# One state per repo path: pending kind (A M D R !), C = in a changelist with no change (same as depot),
+# and marks: L locked, O newer on the branch, S shelved. Indexes are lower-case paths.
+$script:OwnIdx = @{}; $script:ShelvedIdx = @{}; $script:LockIdx = @{}; $script:IncomingIdx = @{}; $script:LastChange = @{}
+$script:LocksAt = $null; $script:IncomingFor = ''; $script:LcBusy = ''; $script:StateCachesRead = $false
+function Rebuild-ShelvedIdx {
+    $script:ShelvedIdx = @{}
+    if (-not $script:ShelfMap) { return }
+    foreach ($k in @($script:ShelfMap.Keys)) { foreach ($sh in @($script:ShelfMap[$k])) { foreach ($f in @($sh.Files)) {
+        if (-not $f -or -not $f.Path) { continue }
+        $l = ([string]$f.Path).ToLowerInvariant(); if (-not $script:ShelvedIdx.ContainsKey($l)) { $script:ShelvedIdx[$l] = New-Object System.Collections.ArrayList }
+        [void]$script:ShelvedIdx[$l].Add($(if ($sh.Local) { [string]$sh.Id + ' (local)' } else { [string]$sh.Name }))
+    } } }
+}
+function File-State([string]$rel) {
+    $l = $rel.ToLowerInvariant(); $k = ''
+    $p = $script:PendingByPath[$rel]; if ($p) { $k = Kind-Letter $p.Kind }
+    $cl = $script:OwnIdx[$l]
+    if (-not $k -and $cl) { $k = 'C' }
+    $f = ''
+    if ($script:LockIdx.ContainsKey($l)) { $f += 'L' }
+    if ($script:IncomingIdx.ContainsKey($l)) { $f += 'O' }
+    if ($script:ShelvedIdx.ContainsKey($l)) { $f += 'S' }
+    return [pscustomobject]@{ Rel = $rel; Kind = $k; Flags = $f; Pending = $p; Cl = $cl }
+}
+function Cl-Text($c) {
+    if (-not $c) { return 'default' + $(if ($script:Branch) { ' [' + $script:Branch + ']' } else { '' }) }
+    $b = $(if ($c.branch) { [string]$c.branch } else { [string]$script:Branch })
+    return ('#' + $c.id + $(if ($b) { ' [' + $b + ']' } else { '' }) + ' ' + $c.name)
+}
+# The hover card of a file: what it is, where it stands, who holds it, what is coming
+function State-Tip($st) {
+    $l = $st.Rel.ToLowerInvariant()
+    $t = New-Object System.Collections.Generic.List[string]
+    $t.Add($st.Rel)
+    $kind = @{ 'A' = 'new, pending'; 'M' = 'modified, pending'; 'D' = 'deleted, pending'; 'R' = 'renamed, pending'; '!' = 'CONFLICT, pending'; 'C' = 'in a changelist, no change (same as depot)'; '?' = 'pending' }[[string]$st.Kind]
+    if (-not $kind) { $kind = 'no change (same as depot)' }
+    $t.Add('State: ' + $kind)
+    if ($st.Pending -or $st.Kind -eq 'C') { $t.Add('Changelist: ' + (Cl-Text $st.Cl)) }
+    if ($st.Pending -and $st.Pending.Old) { $t.Add('Renamed from: ' + $st.Pending.Old) }
+    if ($script:LockIdx.ContainsKey($l)) { $lk = $script:LockIdx[$l]; $t.Add('Locked' + $(if ($lk.Who) { ' by ' + $lk.Who } else { '' }) + '   (' + $lk.Line + ')') }
+    if ($script:IncomingIdx.ContainsKey($l)) { $in = $script:IncomingIdx[$l]; $t.Add('Newer on ' + $script:Branch + ': ' + $in.Commit + ' by ' + $in.Author + ', ' + $in.Date + ': ' + $in.Desc + '   -> Get latest') }
+    if ($script:ShelvedIdx.ContainsKey($l)) { $t.Add('Shelved in: ' + (@($script:ShelvedIdx[$l]) -join ', ')) }
+    if ($script:LastChange.ContainsKey($l)) { $lc = $script:LastChange[$l]; if ($lc) { $t.Add('Last commit: ' + $lc.Id + ' by ' + $lc.Author + ', ' + (Format-CommitDate $lc.Date) + ': ' + (($lc.Desc -split "`n")[0]) + $(if ($lc.Workspace) { '  (' + $lc.Workspace + ')' } else { '' })) } else { $t.Add('Last commit: none (never submitted)') } }
+    else { $t.Add('Last commit: reading...') }
+    try { $fi = New-Object System.IO.FileInfo((Full-Path $st.Rel)); if ($fi.Exists) { $t.Add('On disk: ' + ('{0:N1} MB' -f ($fi.Length / 1MB)) + ', saved ' + $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) } elseif (-not [System.IO.Directory]::Exists($fi.FullName)) { $t.Add('On disk: not on this PC') } } catch {}
+    return ($t -join "`r`n")
+}
+# last commit of a hovered file: dv log -n 1 in the background, one at a time, kept for the session
+function Want-LastChange([string]$rel) {
+    $l = $rel.ToLowerInvariant()
+    if ($script:LastChange.ContainsKey($l) -or $script:LcBusy -or $script:SyncMode -or -not $script:Root) { return }
+    $script:LcBusy = $rel
+    Start-DvAsync @('log', $rel, '-n', '1', '--date', 'iso') 'Apply-LastChange' $true $false ''
+}
+function Apply-LastChange($r) {
+    $rel = $script:LcBusy; $script:LcBusy = ''
+    if (-not $rel) { return }
+    $c = $null; if ($r.Code -eq 0) { $c = @(Parse-Log $r.Lines | Select-Object -First 1)[0] }
+    $script:LastChange[$rel.ToLowerInvariant()] = $c
+    # the card already open for this file: shown again with its last commit
+    if ($script:CardShown -and $script:CardFor -and $script:CardFor.Rel -eq $rel) { Card-Show }
+}
+# The hover card: shows only after the mouse rests ~1.2 s on the same file (not on every pass), hides as
+# soon as the mouse moves to another row, leaves or clicks. Its last commit is asked for while it waits.
+$script:Card = New-Object System.Windows.Forms.ToolTip; $script:Card.UseAnimation = $false; $script:Card.UseFading = $false
+$script:CardFor = $null; $script:CardShown = $false
+$cardTimer = New-Object System.Windows.Forms.Timer; $cardTimer.Interval = 1200
+function Card-Hide {
+    $cardTimer.Stop()
+    if ($script:CardFor -and $script:CardShown) { try { $script:Card.Hide($script:CardFor.Ctl) } catch {} }
+    $script:CardShown = $false; $script:CardFor = $null
+}
+function Card-Arm($ctl, $obj, [string]$rel, [string]$prefix = '') {
+    if ($script:CardFor -and $script:CardFor.Obj -eq $obj) { return }
+    Card-Hide
+    $script:CardFor = [pscustomobject]@{ Ctl = $ctl; Obj = $obj; Rel = $rel; Prefix = $prefix }
+    Want-LastChange $rel
+    $cardTimer.Start()
+}
+function Card-Under($ctl) {
+    $pt = $ctl.PointToClient([System.Windows.Forms.Cursor]::Position)
+    if ($ctl -is [System.Windows.Forms.TreeView]) { return $ctl.GetNodeAt($pt) } else { return $ctl.GetItemAt($pt.X, $pt.Y) }
+}
+function Card-Show {
+    $f = $script:CardFor; if (-not $f) { return }
+    if ((Card-Under $f.Ctl) -ne $f.Obj) { Card-Hide; return }
+    $pt = $f.Ctl.PointToClient([System.Windows.Forms.Cursor]::Position)
+    $script:Card.Show(($f.Prefix + (State-Tip (File-State $f.Rel))), $f.Ctl, ($pt.X + 14), ($pt.Y + 22), 30000)
+    $script:CardShown = $true
+}
+$cardTimer.Add_Tick({ $cardTimer.Stop(); Card-Show })
+# a file row of any tree: arm the card
+function Hover-Node($node) {
+    if (-not $node -or -not $node.Tag) { return }
+    $ty = [string]$node.Tag.Type; $rel = ''
+    if ($ty -eq 'lfile') { $rel = Norm $node.Tag.Path } elseif ($ty -in 'dfile', 'stale', 'shelffile') { $rel = [string]$node.Tag.Path } elseif ($ty -eq 'file') { $rel = [string]$node.Tag.Item.Path }
+    if (-not $rel) { return }
+    Card-Arm $node.TreeView $node $rel
+}
+# locks: dv lock in the background (slow, ~10 s), at start then every 10 minutes and after a lock change
+function Start-Locks([bool]$force = $false) {
+    if (-not $script:Root -or $script:SyncMode) { return }
+    if (-not $force -and $script:LocksAt -and ((Get-Date) - $script:LocksAt).TotalMinutes -lt 10) { return }
+    $script:LocksAt = Get-Date
+    Start-DvAsync @('lock') 'Apply-Locks' $true $false ''
+}
+function Set-LockIdx($rows) {
+    $idx = @{}; foreach ($x in @($rows)) { if ($x -and $x.Path) { $idx[([string]$x.Path).ToLowerInvariant()] = $x } }
+    $changed = ((@($idx.Keys | Sort-Object) -join '|') -ne (@($script:LockIdx.Keys | Sort-Object) -join '|'))
+    $script:LockIdx = $idx
+    return $changed
+}
+function Apply-Locks($r) {
+    if ($r.Code -ne 0) { return }
+    try { [System.IO.File]::WriteAllLines((Dvcl-File 'locks-cache.txt'), [string[]]@($r.Lines), $script:Utf8) } catch {}
+    if (Set-LockIdx @(Parse-Locks $r.Lines)) { Restate-Views }
+}
+# newer files on the branch: listed in the background when the branch has new commits (kept for offline)
+function Start-Incoming {
+    if (-not $script:Root -or $script:SyncMode -or -not $script:Head -or -not $script:WsCommit -or $script:Head -eq $script:WsCommit) { return }
+    $key = $script:WsCommit + '|' + $script:Head
+    if ($script:IncomingFor -eq $key) { return }
+    $script:IncomingFor = $key
+    $ps = [powershell]::Create()
+    [void]$ps.AddCommand((Join-Path $PSScriptRoot 'dvcl-incoming.ps1')).AddParameter('Workspace', $script:Root).AddParameter('WsCommit', $script:WsCommit)
+    $job = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke(); Args = @('(incoming)'); Done = 'Apply-Incoming'; Raw = $true; Quiet = $true; LogLines = $false; Sw = [Diagnostics.Stopwatch]::StartNew(); Busy = $false }
+    [void]$script:Jobs.Add($job); $jobTimer.Start()
+}
+function Set-IncomingIdx($rows) { $idx = @{}; foreach ($x in @($rows)) { if ($x -and $x.Path) { $idx[([string]$x.Path).ToLowerInvariant()] = $x } }; $script:IncomingIdx = $idx }
+function Apply-Incoming($r) {
+    if ($r.Error) { Write-Log ('incoming: ' + $r.Error); $script:IncomingFor = ''; return }
+    Set-IncomingIdx @($r.Rows)
+    try {
+        $lines = @("#dvcl-incoming1`t" + $script:WsCommit + "`t" + $script:Head) + @(@($r.Rows) | ForEach-Object { $_.Path + "`t" + $_.Commit + "`t" + $_.Author + "`t" + $_.Date + "`t" + $_.Desc })
+        [System.IO.File]::WriteAllLines((Dvcl-File 'incoming-cache.tsv'), [string[]]$lines, $script:Utf8)
+    } catch {}
+    Restate-Views
+}
+# caches read once per session (locks; newer files, if taken at this workspace commit)
+function Load-StateCaches {
+    if ($script:StateCachesRead -or -not $script:Root) { return }
+    $script:StateCachesRead = $true
+    try { $f = Dvcl-File 'locks-cache.txt'; if (Test-Path -LiteralPath $f) { [void](Set-LockIdx @(Parse-Locks ([System.IO.File]::ReadAllLines($f)))) } } catch {}
+    try {
+        $f = Dvcl-File 'incoming-cache.tsv'
+        if (Test-Path -LiteralPath $f) {
+            $all = [System.IO.File]::ReadAllLines($f); $h = $all[0].Split("`t")
+            if ($h.Count -gt 2 -and $h[1] -eq $script:WsCommit) {
+                Set-IncomingIdx @($all | Select-Object -Skip 1 | ForEach-Object { $x = $_.Split("`t"); if ($x.Count -ge 5) { [pscustomobject]@{ Path = $x[0]; Commit = $x[1]; Author = $x[2]; Date = $x[3]; Desc = $x[4] } } })
+                $script:IncomingFor = $script:WsCommit + '|' + $h[2]
+            }
+        }
+    } catch {}
+}
+# the icons of every view again (marks changed)
+function Restate-Views { Build-Tree; $script:LocalBuilt = $false; $script:DepotBuilt = $false; Show-Tab }
 $script:LocalBuilt = $false
 $script:DepotPaths = $null
 
@@ -2054,9 +2247,9 @@ function Is-Unloaded($node) { return ($node.Nodes.Count -eq 1 -and $null -eq $no
 # Icon + color by state; folders also get the badge when they are pending themselves (new folder)
 function Mark-Pending($node, [string]$rel) {
     $isDir = $node.Tag.Type -in 'dir', 'ddir'
-    $p = $script:PendingByPath[$rel]
-    if ($p) { $k = Kind-Letter $p.Kind; $node.ForeColor = $colKind[$k]; Set-Icon $node ($(if ($isDir) { 'folder-' } else { 'file-' }) + $k) }
-    else { Set-Icon $node $(if ($isDir) { 'folder' } else { 'file' }) }
+    $st = File-State $rel
+    if ($st.Kind -and $st.Kind -ne 'C') { $node.ForeColor = $colKind[$st.Kind] }
+    Set-Icon $node (State-IconKey $isDir $st.Kind $(if ($isDir) { '' } else { $st.Flags }))
 }
 
 # Tags: Local { Type dir|lfile; Path = full Windows path; Name }  Depot { Type ddir|dfile; Path = repo path; Name }
@@ -2232,6 +2425,11 @@ function Open-PathInExplorer([string]$kind, [string]$text) {
     if (-not $t) { if ($script:Root) { Open-InExplorer $script:Root }; return }
     if ($t -notmatch '^[A-Za-z]:') { $t = Join-Path $script:Root ($t -replace '/', '\') }
     Open-InExplorer $t
+}
+foreach ($t0 in @($tv, $tvLocal, $tvDepot)) {
+    $t0.Add_NodeMouseHover({ param($s, $e) Hover-Node $e.Node })
+    $t0.Add_MouseMove({ param($s, $e) if ($script:CardFor -and $script:CardFor.Ctl -eq $s -and (Card-Under $s) -ne $script:CardFor.Obj) { Card-Hide } })
+    $t0.Add_MouseLeave({ Card-Hide }); $t0.Add_MouseDown({ Card-Hide })
 }
 $tvLocal.Add_NodeMouseDoubleClick({ param($s, $e) if ($e.Node.Tag -and $e.Node.Tag.Type -eq 'lfile') { Open-InExplorer $e.Node.Tag.Path } })
 $tvDepot.Add_NodeMouseDoubleClick({ param($s, $e) if ($e.Node.Tag -and $e.Node.Tag.Type -eq 'dfile') { Open-InExplorer (Join-Path $script:Root ($e.Node.Tag.Path -replace '/', '\')) } })
@@ -2943,6 +3141,15 @@ function Run-GuiSelfCheck {
         C 'branches: last list kept and shown again at start (cache), workspaces column filled' (@($script:BrRows).Count -eq 1 -and [string]$script:BrRows[0].Workspaces -eq 'Town @ PC1 (this)' -and $lvBr.Items.Count -eq 1 -and $lblBr.Text -like '*Updated*')
         $script:BrRows = $brKeep; $script:BrAt = $brAtKeep
         if ($brBak) { [System.IO.File]::WriteAllBytes($brCf, $brBak) } else { Remove-Item -LiteralPath $brCf -ErrorAction SilentlyContinue }
+        # file state: icons with marks, C = in a changelist with no change, hover card
+        $oKeep = $script:OwnIdx; $lKeep = $script:LockIdx; $iKeep = $script:IncomingIdx
+        $script:OwnIdx = @{ 'game/t/same.uasset' = [pscustomobject]@{ id = 7; name = 'town'; branch = 'job001'; files = @() } }
+        $script:LockIdx = @{ 'game/t/same.uasset' = [pscustomobject]@{ Path = 'Game/T/same.uasset'; Who = 'sam'; Line = 'Game/T/same.uasset locked by sam' } }
+        $script:IncomingIdx = @{ 'game/t/same.uasset' = [pscustomobject]@{ Path = 'Game/T/same.uasset'; Commit = 'dv.commit.9'; Author = 'al'; Date = '2026-11-28 10:00'; Desc = 'roof' } }
+        $fs = File-State 'Game/T/same.uasset'; $ftip = State-Tip $fs; $fk = State-IconKey $false $fs.Kind $fs.Flags
+        $script:OwnIdx = $oKeep; $script:LockIdx = $lKeep; $script:IncomingIdx = $iKeep
+        C 'file state: in a changelist with no change = C, locked + newer marks, hover card says it all' ($fs.Kind -eq 'C' -and $fs.Flags -eq 'LO' -and $fk -eq 'file-C+LO' -and $icons.Images.ContainsKey($fk) -and $ftip -like '*no change (same as depot)*' -and $ftip -like '*#7 `[job001`] town*' -and $ftip -like '*Locked by sam*' -and $ftip -like '*Newer on*dv.commit.9 by al*Get latest*') ($fk + ' | ' + ($ftip -replace "`r`n", ' / '))
+        C 'hover card: shows after a moment (not on every pass), no instant tooltips on the trees' ($cardTimer.Interval -ge 1000 -and -not $tv.ShowNodeToolTips -and -not $tvLocal.ShowNodeToolTips -and -not $tvDepot.ShowNodeToolTips -and -not $vSub.Files.ShowItemToolTips)
         C 'branch switch: checklist dialog and checks in place' ((Get-Command Show-SwitchCheck -ErrorAction SilentlyContinue) -and (Get-Command Get-SwitchCheck -ErrorAction SilentlyContinue) -and $lvBr.Columns[4].Text -eq 'Workspaces on it')
         C 'submitted: Workspace column (from the [ws: ...] line dvcl adds)' ($vSub.List.Columns[3].Text -eq 'Workspace' -and $vSub.List.Columns[4].Text -eq 'Description')
         $cln = @($tv.Nodes | Where-Object { $_.Tag -and $_.Tag.Type -eq 'cl' })

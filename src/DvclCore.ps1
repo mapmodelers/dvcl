@@ -1114,6 +1114,32 @@ function Ue-Release([string[]]$rels) {
 function Ue-Reload([string[]]$rels) { if (@($rels).Count) { [void](Invoke-Ue (Ue-Code 'reload_files' $rels)) } }
 
 # Files changed in the commits newer than the workspace's (what Get latest will write)
+# The files of the branch's commits newer than the workspace: path -> newest commit (id, author, date, text)
+function Incoming-Detail([string]$wsCommit) {
+    $ws = Commit-Num $wsCommit
+    if ($ws -le 0) { return @() }
+    $r = Invoke-Dv @('log', '-n', '200', '--date', 'iso') $true
+    $h = @{}
+    # oldest first, so the newest commit of a file wins
+    foreach ($c in @(@(Parse-Log $r.Lines | Where-Object { $_.Num -gt $ws }) | Sort-Object Num)) {
+        $s = Invoke-Dv @('show', $c.Id, '--name-status', '--color', 'never') $true
+        foreach ($f in @(Parse-ShowFiles $s.Lines)) { $h[$f.Path.ToLowerInvariant()] = [pscustomobject]@{ Path = $f.Path; Commit = $c.Id; Author = $c.Author; Date = (Format-CommitDate $c.Date); Desc = (($c.Desc -split "`n")[0]) } }
+    }
+    $h.Values   # streamed
+}
+# dv lock lines -> path, who, line (format kept loose: the path is the first token with / or a dot)
+function Parse-Locks([string[]]$lines) {
+    $res = New-Object System.Collections.ArrayList
+    foreach ($l0 in @($lines)) {
+        $l = ([string]$l0).Trim()
+        if (-not $l -or $l -match '^(no active locks|locks?:?$)') { continue }
+        $path = ''; foreach ($t in ($l -split '\s+')) { $t2 = $t.Trim('"', "'", ',', ':'); if ($t2 -match '[/.]' -and $t2 -notmatch '^dv\.' -and $t2 -notmatch '^\d') { $path = $t2; break } }
+        if (-not $path) { continue }
+        $who = ''; if ($l -match '(?:locked )?by\s+([^\s,()]+)') { $who = $Matches[1] } elseif ($l -match '\(([^)]+)\)') { $who = $Matches[1] }
+        [void]$res.Add([pscustomobject]@{ Path = (Norm $path); Who = $who; Line = $l })
+    }
+    $res.ToArray()   # streamed
+}
 function Incoming-Files([string]$wsCommit) {
     $ws = Commit-Num $wsCommit
     if ($ws -le 0) { return @() }
