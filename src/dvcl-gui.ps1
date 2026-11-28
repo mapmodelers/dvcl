@@ -1413,6 +1413,7 @@ function Show-Pending($st, [bool]$unreachable) {
     # Diversion shelves: listed online in the background (no lock), cached for offline
     if (-not $script:Offline -and -not $unreachable) { if ($script:OpDepth -gt 0) { $script:OpLater['shelf'] = $true } else { Start-DvAsync @('shelf') 'Apply-DvShelves' $true $true '' } }
     $note = ''; if ($script:BaselineFresh) { $note = '  (tracking from now)' }
+    if ($script:Offline) { $rn = Record-Note $st.Commit; if ($rn) { $note += '  ' + $rn.Substring(0, $rn.IndexOf(':')) + ': Tools > Refresh offline record' } }
     if ($unreachable) { Set-Mode 'down' '' }
     elseif ($script:Offline) { Set-Mode 'offline' ($script:ModeText['offline'] + $note) }
     elseif ($st.Syncing) { Set-Mode 'online' 'Syncing...' }
@@ -1779,6 +1780,15 @@ function Ensure-Online([string]$what) {
 }
 
 # Get latest: the files of the newer commits are released in Unreal first and reloaded after
+function Do-RefreshRecord {
+    if (Op-Busy) { return }
+    Begin-Op 'Refreshing the offline record'
+    try {
+        if (-not (Ensure-Online 'Refresh offline record')) { Back-Offline; return }
+        try { Run-Busy { Refresh-Record } 'Waiting for Diversion, then taking the record' } finally { Back-Offline }
+        Refresh-All
+    } finally { End-Op }
+}
 function Do-GetLatest {
     if (Op-Busy) { return }
     Begin-Op 'Getting latest'
@@ -1793,7 +1803,7 @@ function Do-GetLatest {
         if ($clash.Count -and -not (Ask-YesNo ([string]$clash.Count + " incoming file(s) also have your own changes:`r`n" + ((@($clash) | Select-Object -First 8) -join "`r`n") + $(if ($clash.Count -gt 8) { "`r`n..." } else { '' }) + "`r`n`r`nDiversion merges them or marks them as conflicts. To be safe, shelve them first.`r`n`r`nGet latest anyway?") 'Get latest')) { return }
         if (-not (Ue-Prepare $script:Incoming 'Get latest')) { return }
         try {
-            Run-Busy { Get-Latest; Say ("Got " + $script:Incoming.Count + " changed file(s). Your pending changes were kept.") 'Gray' } 'Getting latest'
+            Run-Busy { Get-Latest; Say ("Got " + $script:Incoming.Count + " changed file(s). Your pending changes were kept.") 'Gray'; Refresh-Record } 'Getting latest'
         } finally { Ue-Finish $script:Incoming }
     } finally { Back-Offline }
     Refresh-All
@@ -2561,6 +2571,7 @@ $btnGet = Add-Btn 'Get latest' "Pull the branch's new commits into your workspac
 $ddTools = Add-DropBtn 'Tools' 'Changelist maintenance'
 [void](Add-DropItem $ddTools 'Remove all not-pending entries' 'Drop entries Diversion no longer reports (committed elsewhere)' { Do-CleanStale '' })
 [void](Add-DropItem $ddTools 'Recover entries lost by dvcl 0.2' 'Put back files that dvcl 0.2 dropped from changelists while sync was paused' { Do-Recover })
+[void](Add-DropItem $ddTools 'Refresh offline record' "Online for this only: Diversion's own pending list and a new folder snapshot at the workspace's commit (fixes false changes after the workspace moved while offline)" { Do-RefreshRecord })
 $miSafe = Add-DropItem $ddTools 'Stay offline (safety)' 'Sync is on only during an action (submit, shelve, revert, unshelve, get latest), never left on. A dvcl that stopped while online is undone within 15 s. Uploads only happen during those actions.' {
     if (Op-Busy) { return }
     Set-Safety (-not (Safety-On)); $miSafe.Checked = (Safety-On)

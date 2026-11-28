@@ -362,8 +362,36 @@ function Set-Sync([bool]$on) {
 
 function Get-Latest {
     $r = Invoke-Dv @('update')
-    if ($r.Code -ne 0) { Fail ("dv update failed: " + ($r.Lines -join ' ')) }
+    if ($r.Code -ne 0) {
+        # nothing to get is not a failure
+        if (($r.Lines -join ' ') -match 'already up.to.date') { Say "Already up to date." 'Green'; return }
+        Fail ("dv update failed: " + ($r.Lines -join ' '))
+    }
     Say "Got latest from the branch." 'Green'
+}
+# Offline record = the folder snapshot dvcl compares against while sync is paused (baseline.tsv) and the
+# commit it was taken at. Taken at another commit than the workspace's: the list shows false changes.
+function Baseline-Commit {
+    $f = Dvcl-File 'baseline.tsv'
+    if (-not (Test-Path -LiteralPath $f)) { return '' }
+    # first line only, file closed at once (ReadLines + Select-Object would keep it open)
+    try { $sr = New-Object System.IO.StreamReader($f); try { $h = ([string]$sr.ReadLine()).Split("`t") } finally { $sr.Dispose() }; if ($h.Count -gt 1) { return $h[1] } } catch {}
+    return ''
+}
+function Record-Note([string]$wsCommit) {
+    $b = Baseline-Commit
+    if (-not $b -or -not $wsCommit -or $b -eq $wsCommit) { return '' }
+    return ("offline record from " + $b + ", workspace at " + $wsCommit + ": the list may show false changes. Refresh it: dvcl record (window: Tools > Refresh offline record)")
+}
+# The offline record taken again from Diversion itself: called while online (With-Sync / Ensure-Online),
+# waits until Diversion has synced everything, then its own pending list + a new snapshot at its commit
+function Refresh-Record {
+    $st = Get-Pending $true
+    if ($st.Paused) { Fail "sync is still paused: the record was not refreshed" }
+    Write-Baseline $st.Files $st.Commit $true
+    if ($st.Branch) { Save-LastHead $st.Branch $st.Commit }
+    Write-Log ('record refreshed at ' + $st.Commit + ', ' + @($st.Files).Count + ' pending from Diversion')
+    Say ("Offline record refreshed at " + $st.Commit + ": " + @($st.Files).Count + " pending file(s), as Diversion lists them.") 'Green'
 }
 
 # dv log for one path: plain lines for display
@@ -548,7 +576,12 @@ function Switch-Branch([string]$name, [bool]$take) {
     }
     $a = @('checkout', $name, '--ignore-shelf'); if ($take) { $a += '--take-changes' }
     $r = Invoke-Dv $a
-    if ($r.Code -ne 0) { Fail ("dv checkout failed: " + ($r.Lines -join ' ')) }
+    if ($r.Code -ne 0) {
+        # dv may end by asking "load a saved shelf?" (no one answers, so none is loaded): the checkout itself
+        # is done; the check below says whether the workspace really is on the branch
+        if (($r.Lines -join ' ') -match 'saved shelf') { Write-Log ('branch switch: dv asked to load a saved shelf, none loaded: ' + ($r.Lines -join ' ')) }
+        else { Fail ("dv checkout failed: " + ($r.Lines -join ' ')) }
+    }
     # check the result: on the branch, and nothing unexpected pending
     $st = $null; try { $st = Get-Pending $true } catch { Write-Log ('branch switch: status after checkout not read: ' + $_.Exception.Message) }
     if ($st -and $st.Branch -and $st.Branch -ine $name) { Fail ("dv checkout returned, but the workspace reports branch '" + $st.Branch + "'") }
@@ -897,9 +930,12 @@ function Set-CLDesc([string]$name, [string]$desc) {
     $c.desc = ([string]$desc).Trim(); Save-Db
 }
 
-function Remove-CL([string]$name) {
+function Remove-CL([string]$name, [bool]$force = $false) {
     Load-Db   # re-read: another window, the command line or an agent may have changed it
     $c = Find-CL $name; if (-not $c) { Fail ("no changelist '" + $name + "'") }
+    # its shelves would bring it back (a shelf makes its changelist): they go first
+    $shs = @(@((Current-ShelfMap)[$c.name.ToLowerInvariant()]) | Where-Object { $_ })
+    if ($shs.Count -and -not $force) { Fail ("changelist '" + $c.name + "' has " + $shs.Count + " shelf(s) (" + ((@($shs) | ForEach-Object { $(if ($_.Local) { $_.Id } else { $_.Name }) }) -join ', ') + "): delete them first (dvcl shelf delete <name>), else they bring the changelist back") }
     [void]$script:CLs.Remove($c); Save-Db
     Say ("Deleted changelist '" + $c.name + "' (" + $c.files.Count + " file(s) back to default). Nothing was reverted.") 'Green'
 }

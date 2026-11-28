@@ -2,6 +2,14 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.38.0 - 2026-11-28
+
+- Offline record: `dvcl record` (window: Tools > Refresh offline record) takes it again from Diversion, online for this only; stay offline stays on. `dvcl status` and the window warn when the record was taken at another commit than the workspace's (false changes in the list).
+- `dvcl get`: goes online for this only (it failed on a paused workspace), "already up to date" is not an error, and the offline record is taken again after it (window too).
+- Branch switch: Diversion's "load a saved shelf?" question no longer counts as a failure; the result is still checked.
+- From a script: a command that needs a yes now fails without `-y` (exit code 2) instead of printing "Cancelled." and succeeding; a "no" also exits with 2.
+- Deleting a changelist that still has shelves is refused (the shelves would bring it back).
+
 ## 0.37.1 - 2026-11-21
 
 - State bar: the branch the workspace is on shows as a pill tinted with the branch's color (grey for main), branch icon + name; then its commit. Branch colors softer.

@@ -22,8 +22,11 @@ function Show-List($pending) {
 
 function Confirm-Or-Exit([string]$q, [bool]$yes) {
     if ($yes) { return }
+    # run from a script (no one to answer): stop with an error, a script must see that nothing was done
+    $noConsole = $false; try { $noConsole = [Console]::IsInputRedirected } catch {}
+    if ($noConsole) { Write-Host ("ERROR: " + $q + " needs an answer: add -y (run without a console). Nothing was done.") -ForegroundColor Red; exit 2 }
     $a = Read-Host ($q + " [y/N]")
-    if ($a -notmatch '^(y|yes|o|oui)$') { Say "Cancelled." 'Yellow'; exit 0 }
+    if ($a -notmatch '^(y|yes|o|oui)$') { Say "Cancelled: nothing was done." 'Yellow'; exit 2 }
 }
 
 function Show-Help {
@@ -58,6 +61,7 @@ Run inside a Diversion workspace (any subfolder).
   dvcl safety on|off            stay offline (default on): sync is on only during an action, never left
                                 on; a dvcl that stopped while online is undone by the next dvcl
   dvcl shelf delete <shelf>     delete a shelf (local or Diversion)
+  dvcl record                   refresh the offline record from Diversion (online for this only)
   dvcl shelve-files <cl> [@list]    shelve these pending files of <cl> (Unreal's Shelve)
   dvcl unshelve-files <cl> [@list]  apply these shelved files of <cl>, newest shelf first
   dvcl delete-shelved <cl> [@list]  delete <cl>'s shelves holding these files (whole shelves)
@@ -243,6 +247,11 @@ function Run-SelfTest {
             $known = @([pscustomobject]@{ Index = 1; Kind = 'Modified'; Path = 'Game/Content/C.uasset'; Old = $null })
             Write-Baseline $known 'dv.commit.1'
             T "offline: no change = only the known pending file" ((@(Get-OfflinePending)).Count -eq 1)
+            T "offline record: same commit = no warning, other commit = warning naming both" (-not (Record-Note 'dv.commit.1') -and (Record-Note 'dv.commit.5') -like '*dv.commit.1*dv.commit.5*') (Record-Note 'dv.commit.5')
+            $origDv2 = ${function:Invoke-Dv}
+            Set-Item function:script:Invoke-Dv { param($a, $q, $b) [pscustomobject]@{ Code = 1; Lines = @("Target of update is already up-to-date run 'dv workspace resume' to enable sync: workspace is paused"); Upload = '' } }
+            $glOk = $true; try { Get-Latest } catch { $glOk = $false } finally { Set-Item function:script:Invoke-Dv $origDv2 }
+            T "get: already up to date is not a failure" $glOk
             Start-Sleep -Milliseconds 50
             MkF 'Game/Content/A.uasset' 'a2-longer'; Remove-Item -LiteralPath (Full-Path 'Game/Content/B.uasset'); MkF 'Game/Content/New/D.uasset' 'd'
             MkF 'Game/Saved/other.txt' 'ignored'
@@ -302,8 +311,9 @@ function Run-SelfTest {
             T "shelves map to changelists (recorded, by name, created when missing)" ($m.ContainsKey('my_work') -and $m.ContainsKey('other_work') -and (Find-CL 'other_work'))
             T "shelf name without dvcl stamp -> changelist" ((Shelf-ClName ([pscustomobject]@{ Name = 'town_blockout_20261111-0645'; Cl = '' })) -eq 'town_blockout' -and (Shelf-ClName ([pscustomobject]@{ Name = 'x'; Cl = 'mine' })) -eq 'mine')
             T "Diversion shelf list parsed one row per shelf" (@(Read-Shelves @('shelf a_20261111-0101 (dv.shelf.1)', '  Created: today', 'shelf b (dv.shelf.2)')).Count -eq 2)
-            Remove-CL 'other_work'; Remove-CL 'my_work'
-            Delete-LocalShelf $id2
+            $rf = ''; try { Remove-CL 'other_work' } catch { $rf = $_.Exception.Message }
+            T "delete: a changelist that still has shelves is refused (they would bring it back)" ($rf -like '*has 1 shelf*' -and (Find-CL 'other_work')) $rf
+            Delete-LocalShelf $id2; Remove-CL 'other_work'; Remove-CL 'my_work' $true
             $other = @($ls[0].Files | Where-Object { $_.Path -ne 'Game/Content/A.uasset' } | Select-Object -First 1)[0].Path
             MkF $other 'changed-other'
             Apply-LocalShelf $id @('Game/Content/A.uasset')
@@ -533,6 +543,7 @@ try {
                 $st.Files = Get-OfflinePending
                 $sync = 'OFFLINE: pending files from dvcl''s folder scan (dvcl sync on = go online)'
                 if ($script:BaselineFresh) { $sync += '; tracking started now, earlier offline edits may be missing' }
+                $rn = Record-Note $st.Commit; if ($rn) { Say ('WARNING: ' + $rn) 'Yellow' }
             } elseif (-not $st.Syncing) { Save-LastStatus $st.Files }
             Say ("Repo " + $script:Root + "  |  branch " + $st.Branch + "  |  " + $st.Commit + "  |  " + $sync) 'DarkGray'
             Show-List $st.Files
@@ -785,7 +796,9 @@ try {
             }
         }
 
-        'get' { Get-Latest }
+        # online for this only (stay offline stays on), then the offline record is taken again at the new commit
+        'get' { With-Sync { Get-Latest; Refresh-Record } }
+        'record' { With-Sync { Refresh-Record } }
 
         'sync' {
             $a = ([string]$argv[0]).ToLowerInvariant()

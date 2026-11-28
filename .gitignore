@@ -11,3 +11,4 @@ tests/gui-selfcheck-demo.txt
 ue/_ref/
 # dev watcher: requests, results, local settings (never published)
 _run/
+*.local.md

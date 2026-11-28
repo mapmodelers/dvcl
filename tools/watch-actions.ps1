@@ -22,6 +22,8 @@ function Need-Workspace { $ws = Local-Setting 'workspace.txt'; if (-not $ws -or 
 
 function Do-Selftest {
     $o = @(cmd /c "`"$RepoDir\dvcl.cmd`" selftest" 2>&1 | ForEach-Object { [string]$_ })
+    [System.IO.File]::WriteAllLines((Join-Path $RepoDir 'tests\selftest.log'), [string[]]$o)
+    if (-not ($o -match 'SELFTEST:')) { throw ('no result: ' + ((@($o) | Select-Object -Last 4) -join ' | ')) }
     $f = @($o | Where-Object { $_ -like 'FAIL*' }); $sum = (@($o | Where-Object { $_ -like 'SELFTEST:*' }) -join '')
     if ($f.Count -or $sum -notlike '*, 0 failed') { throw ($sum + ' :: ' + ($f -join ' || ')) }
     return $sum
