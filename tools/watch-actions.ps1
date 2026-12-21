@@ -169,7 +169,8 @@ function Do-PushBranch {
         $h = @(git diff --cached -U0 | Select-String -Pattern ('^\+.*(' + $words + ')'))
         if ($h.Count) { git reset -q 2>&1 | Out-Null; throw ([string]$h.Count + ' staged line(s) hold a private word: not committed') }
         if (git diff --cached --name-only) { git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' } }
-        git push -q -u origin $br 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'push failed' }
+        $po = @(git push -u origin $br 2>&1 | ForEach-Object { [string]$_ })
+        if ($LASTEXITCODE) { Start-Sleep 5; $po = @(git push -u origin $br 2>&1 | ForEach-Object { [string]$_ }); if ($LASTEXITCODE) { throw ('push failed: ' + ((@($po) | Select-Object -Last 3) -join ' | ')) } }
         Remove-Item -LiteralPath (Join-Path $RunDir 'commit-message.txt') -Force -ErrorAction SilentlyContinue
         return ('pushed ' + $br + ' ' + (git rev-parse --short HEAD))
     } finally { Pop-Location }
