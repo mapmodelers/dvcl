@@ -51,7 +51,10 @@ Run inside a Diversion workspace (any subfolder).
   dvcl shelves                  list shelves and their files
   dvcl unshelve <shelf> [<cl>]  apply one (kept) into <cl> (default: the shelf's changelist)
   (revert / shelve / unshelve need Diversion sync: on for that command only, then off again)
-  dvcl get                      get latest: pull the branch's new commits into the workspace
+  dvcl get                      get latest: pull the branch's new commits into the workspace. Files you
+                                changed that the branch changed too: it stops and lists them, then
+  dvcl get --take-incoming      the branch's version of each (yours copied to .dvcl\get-backup first)
+  dvcl get --keep-mine [@list]  yours of each (or only of the files in @list, the branch's for the rest)
   dvcl branches                 list branches (current first); changelists remember their branch
   dvcl branch new <name>        create a branch from the current branch's head (workspace stays put)
   dvcl branch switch <name>     switch the workspace (refused with pending files; --take brings them along)
@@ -104,6 +107,7 @@ function Run-SelfTest {
         ''
     )
     $script:ok = 0; $script:ko = 0
+    $script:CheckOutOfDate = $false   # tested on its own below (it asks dv)
     function T([string]$name, [bool]$cond, [string]$detail = '') {
         if ($cond) { Write-Host ("PASS  " + $name) -ForegroundColor Green; $script:ok++ } else { Write-Host ("FAIL  " + $name + $(if ($detail) { '  :: ' + $detail } else { '' })) -ForegroundColor Red; $script:ko++ }
     }
@@ -296,6 +300,42 @@ function Run-SelfTest {
             T "submit: a later part with nothing left is not an error, the new commit id is kept" ($spOk -eq $true -and $script:DvCalls -eq 2 -and $script:LastCommitId -eq 'dv.commit.9') ([string]$spOk + ' calls ' + $script:DvCalls + ' id ' + $script:LastCommitId)
             $nh = ''; try { [void](New-CL '--help' '') } catch { $nh = [string]$_ }
             T "new: a name starting with - is refused" ($nh -like '*not a changelist name*') $nh
+            # ---- get latest: files changed here and on the branch
+            MkF 'Game/Content/G/a.uasset' 'mine-a'; MkF 'Game/Content/G/b.uasset' 'mine-b'; MkF 'Game/Content/G/n.txt' 'mine-n'
+            $gp = @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/a.uasset' }, [pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/b.uasset' }, [pscustomobject]@{ Kind = 'Deleted'; Path = 'Game/Content/G/d.uasset' }, [pscustomobject]@{ Kind = 'Renamed'; Path = 'Game/Content/G/n.txt'; Old = 'Game/Content/G/o.txt' }, [pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/only-mine.uasset' })
+            $gi = @('Game/Content/G/a.uasset', 'game/content/g/B.uasset', 'Game/Content/G/d.uasset', 'Game/Content/G/o.txt', 'Game/Content/G/only-theirs.uasset') | ForEach-Object { [pscustomobject]@{ Path = $_; Kind = 'M'; Commit = 'dv.commit.8'; Author = 'sam'; Date = '2026-12-20 10:00'; Desc = 'x' } }
+            $gc = Get-Clashes $gp $gi
+            T "get: files changed on both sides found (case, renames), the others not" ($gc.Count -eq 4 -and (@($gc | ForEach-Object { $_.Path }) -join ',') -eq 'Game/Content/G/a.uasset,Game/Content/G/b.uasset,Game/Content/G/d.uasset,Game/Content/G/n.txt' -and $gc[2].Mine -eq 'D') ((@($gc | ForEach-Object { $_.Path + '=' + $_.Mine }) -join ','))
+            $gb = Backup-Files @('Game/Content/G/a.uasset', 'Game/Content/G/b.uasset', 'Game/Content/G/d.uasset') 'get'
+            T "get: your versions copied first (deleted ones skipped), list kept" ($gb -and [System.IO.File]::ReadAllText([System.IO.Path]::Combine($gb, 'Game', 'Content', 'G', 'a.uasset')) -eq 'mine-a' -and @([System.IO.File]::ReadAllLines((Join-Path $gb 'files.txt'))).Count -eq 2) $gb
+            $origDv = ${function:Invoke-Dv}; $script:GlArgs = ''
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q) $script:GlArgs = ($a -join ' '); if ($a[0] -eq 'update') { MkF 'Game/Content/G/a.uasset' 'theirs-a'; MkF 'Game/Content/G/b.uasset' 'theirs-b'; MkF 'Game/Content/G/d.uasset' 'theirs-d' }; return [pscustomobject]@{ Code = 0; Lines = @('Updated') } }
+            try { Get-LatestResolved @($gc | Select-Object -First 3) @('Game/Content/G/b.uasset', 'game/content/g/D.uasset') $gb } finally { Set-Item function:script:Invoke-Dv $origDv }
+            T "get: mixed choice = the branch's versions, then yours put back for the files you keep (a delete stays deleted)" ($script:GlArgs -eq 'update --conflict_resolution accept-incoming' -and [System.IO.File]::ReadAllText((Full-Path 'Game/Content/G/a.uasset')) -eq 'theirs-a' -and [System.IO.File]::ReadAllText((Full-Path 'Game/Content/G/b.uasset')) -eq 'mine-b' -and -not (Test-Path -LiteralPath (Full-Path 'Game/Content/G/d.uasset'))) $script:GlArgs
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q) $script:GlArgs = ($a -join ' '); return [pscustomobject]@{ Code = 0; Lines = @('Updated') } }
+            try { Get-LatestResolved @($gc | Select-Object -First 2) @('Game/Content/G/a.uasset', 'Game/Content/G/b.uasset') $gb; $gl1 = $script:GlArgs; Get-LatestResolved @() @() ''; $gl2 = $script:GlArgs } finally { Set-Item function:script:Invoke-Dv $origDv }
+            T "get: all yours = keep-current, nothing on both sides = plain update" ($gl1 -eq 'update --conflict_resolution keep-current' -and $gl2 -eq 'update') ($gl1 + ' | ' + $gl2)
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q) return [pscustomobject]@{ Code = 102; Lines = @('Conflicts were found in the update. Please follow this URL to resolve them: https://app.diversion.dev/merge/x1.') } }
+            $gm = ''; try { Get-Latest } catch { $gm = [string]$_ } finally { Set-Item function:script:Invoke-Dv $origDv }
+            T "get: conflicts explained (nothing lost, how to choose, where in Diversion)" ($gm -like '*Nothing of yours was lost*--take-incoming*https://app.diversion.dev/merge/x1') $gm
+            # ---- never paused while Diversion downloads
+            $origSp = ${function:Sleep-Pumped}; Set-Item function:script:Sleep-Pumped { param($ms) }
+            $script:DlN = 0
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q, [bool]$b) $script:DlN++; if ($a[0] -eq 'workspace') { $script:DlPaused = $true }; if ($script:DlN -lt 3) { return [pscustomobject]@{ Code = 0; Lines = @(); Download = 'Inbound changes: 12 files' } }; return [pscustomobject]@{ Code = 0; Lines = @(); Download = '' } }
+            $script:DlPaused = $false
+            try { $wd = Wait-Download 5; $n1 = $script:DlN; $script:DlN = 0; Pause-Now 'test'; $pz = $script:DlPaused } finally { Set-Item function:script:Invoke-Dv $origDv; Set-Item function:script:Sleep-Pumped $origSp }
+            T "sync: pause waits for the download, stay offline does not pause under one" ($wd -and $n1 -eq 3 -and -not $pz) ('wait ' + $wd + ' calls ' + $n1 + ' paused ' + $pz)
+            # ---- submit checks
+            $origGp = ${function:Get-Pending}; $origId = ${function:Incoming-Detail}
+            Set-Item function:script:Get-Pending { param($w) [pscustomobject]@{ Files = @(); Commit = 'dv.commit.5'; Paused = $false } }
+            Set-Item function:script:Incoming-Detail { param($c) [pscustomobject]@{ Path = 'Game/Content/G/a.uasset'; Kind = 'M'; Commit = 'dv.commit.6'; Author = 'sam'; Date = '2026-12-21 09:00'; Desc = 'x' } }
+            $script:CheckOutOfDate = $true; $odm = ''
+            try { Submit-Items 'default' @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/a.uasset' }) 'm' } catch { $odm = [string]$_ } finally { $script:CheckOutOfDate = $false; Set-Item function:script:Get-Pending $origGp; Set-Item function:script:Incoming-Detail $origId }
+            T "submit: refused when a file changed on the branch after the workspace's commit" ($odm -like '*1 file(s) changed on the branch*dv.commit.6 by sam*Get latest first*') $odm
+            $big = Full-Path 'Game/Content/G/big.bin'; $fs = [System.IO.File]::Create($big); $fs.SetLength(60MB); $fs.Close()
+            $ss = Size-Summary @([pscustomobject]@{ Path = 'Game/Content/G/big.bin' }, [pscustomobject]@{ Path = 'Game/Content/G/b.uasset' }, [pscustomobject]@{ Path = 'Game/Content/G/none.uasset' })
+            T "submit: size shown, files over 50 MB named" ($ss -like '60.0 MB in 2 file(s); 1 over 50 MB (largest Game/Content/G/big.bin, 60.0 MB)') $ss
+            Remove-Item -LiteralPath $big -Force
             # baseline written by older ignore rules (no matcher tag, a now visible file missing)
             $bl = Dvcl-File 'baseline.tsv'; $bt = @([System.IO.File]::ReadAllLines($bl)); $bt[0] = (@($bt[0].Split("`t"))[0..2] -join "`t")
             $bt = @($bt | Where-Object { -not $_.StartsWith("art/keep/scripts/y.py`t") -and -not $_.StartsWith("art/more/sub/z.txt`t") }) + @("art/drop/x.txt`t1|1"); [System.IO.File]::WriteAllLines($bl, [string[]]$bt)
@@ -518,6 +558,7 @@ function Submit-Cli([string]$name, $argv, [bool]$yes) {
             }
             Say ("Submit '" + $name + "' : """ + $desc + """") 'Cyan'
             foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
+            Say ("   " + (Size-Summary $items)) 'Gray'
             Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $yes
             Submit-Items $name $items $desc $st.Files
             Record-AfterSubmit
@@ -685,6 +726,7 @@ try {
                     if ($items.Count -eq 0) { Fail "none of these files is in Diversion's pending list: nothing submitted" }
                     Say ('Submit ' + $items.Count + ' file(s): "' + $script:SfDesc + '"') 'Cyan'
                     foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
+                    Say ("   " + (Size-Summary $items)) 'Gray'
                     Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $script:SfYes
                     Submit-Items '' $items $script:SfDesc $st.Files
                     Record-AfterSubmit
@@ -838,7 +880,41 @@ try {
         }
 
         # online for this only (stay offline stays on), then the offline record is taken again at the new commit
-        'get' { With-Sync { Get-Latest; Refresh-Record } }
+        'get' {
+            $script:GetMode = ''; $script:GetList = @()
+            if ($argv -contains '--take-incoming') { $script:GetMode = 'theirs' }
+            if ($argv -contains '--keep-mine') {
+                if ($script:GetMode) { Fail "--take-incoming or --keep-mine, not both" }
+                $script:GetMode = 'mine'
+                $lf = @($argv | Where-Object { ([string]$_).StartsWith('@') })
+                if ($lf.Count) { $script:GetMode = 'list'; $script:GetList = Read-PathArgs $lf }
+            }
+            With-Sync {
+                $st = Get-Pending $true
+                $inc = @(Incoming-Detail $st.Commit)
+                $cl = Get-Clashes $st.Files $inc
+                if ($cl.Count -and -not $script:GetMode) {
+                    Say ([string]$cl.Count + " file(s) changed both here and on the branch (nothing changed yet):") 'Yellow'
+                    foreach ($c in $cl) { $o = Owner-Of $c.Path; Say ("   {0} here{1} | {2} on the branch: {3}, {4} ({5})  {6}" -f $c.Mine, $(if ($o) { ' in #' + $o.id + ' ' + $o.name } else { '' }), $c.Theirs.Kind, $c.Theirs.Author, $c.Theirs.Date, $c.Theirs.Commit, $c.Path) }
+                    Fail ("choose which version they keep: dvcl get --take-incoming (the branch's) | dvcl get --keep-mine (yours) | dvcl get --keep-mine @list (yours for the files listed). Your versions are copied to .dvcl\get-backup first either way.")
+                }
+                $bk = ''
+                if ($cl.Count) {
+                    $bk = Backup-Files @($cl | ForEach-Object { $_.Path }) 'get'
+                    if ($bk) { Say ("Your versions of the " + $cl.Count + " file(s) changed on both sides copied to " + $bk) 'Gray' }
+                }
+                $mine = @()
+                if ($script:GetMode -eq 'mine') { $mine = @($cl | ForEach-Object { $_.Path }) }
+                elseif ($script:GetMode -eq 'list') {
+                    $ls = Path-Set $script:GetList
+                    $mine = @($cl | Where-Object { $ls.Contains($_.Path) } | ForEach-Object { $_.Path })
+                    $miss = @($script:GetList | Where-Object { $p0 = $_; -not @($cl | Where-Object { $_.Path -ieq $p0 }).Count })
+                    if ($miss.Count) { Say ("   " + $miss.Count + " listed file(s) are not changed on both sides (left as they are): " + $miss[0] + $(if ($miss.Count -gt 1) { ', ...' } else { '' })) 'Yellow' }
+                }
+                Get-LatestResolved $cl $mine $bk
+                Refresh-Record
+            }
+        }
         'record' { With-Sync { Refresh-Record } }
 
         'sync' {

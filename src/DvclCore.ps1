@@ -155,12 +155,13 @@ function Finish-Dv([string[]]$a, [string[]]$out, [int]$code, [bool]$quiet, [bool
     $out = @($out | Where-Object { $null -ne $_ })
     $busy = (@($out | Where-Object { $_ -match $script:DvNoise })).Count -gt 0
     $upl = @($out | Where-Object { $_ -match $script:DvUpload } | Select-Object -First 1)
+    $dl = @($out | Where-Object { $_ -match $script:DvDownload } | Select-Object -First 1)
     $clean = @($out | Where-Object { $_ -notmatch $script:DvNoise })
     if ($logLines) { Write-LogLines @($clean | ForEach-Object { '  | ' + $_ }) }
     else { Write-LogLines @(@('  (' + $clean.Count + ' lines, first 5:)') + @($clean | Select-Object -First 5 | ForEach-Object { '  sample | ' + $_ })) }
     if (-not $quiet -and $script:OnDv) { foreach ($l in $clean) { if ($l.Trim()) { & $script:OnDv $l } } }
     Write-Log ("  exit=" + $code + "  " + [int]$ms + "ms  dv " + ($a -join ' '))
-    return [pscustomobject]@{ Code = $code; Lines = $clean; SyncBusy = $busy; Upload = $(if ($upl.Count) { [string]$upl[0] } else { '' }) }
+    return [pscustomobject]@{ Code = $code; Lines = $clean; SyncBusy = $busy; Upload = $(if ($upl.Count) { [string]$upl[0] } else { '' }); Download = $(if ($dl.Count) { [string]$dl[0] } else { '' }) }
 }
 
 # ---------------------------------------------------------------- depot listing (dv ls)
@@ -379,6 +380,12 @@ function Set-Sync([bool]$on) {
         return
     }
     if (-not $on) {
+        # never paused while Diversion downloads the branch's files: that leaves them half updated
+        if (-not (Wait-Download)) {
+            Write-Log 'sync left on: Diversion is still downloading'
+            Say ("Diversion is still downloading the branch's files: sync left on so the download is not cut. dvcl pauses it once the download is done (next dvcl command, or the window).") 'Yellow'
+            return
+        }
         # Diversion's list from a sync wait seconds ago (after unshelve; nothing written since): reused
         if ($script:SyncedSt -and $script:SyncedAt -and ((Get-Date) - $script:SyncedAt).TotalSeconds -lt 15) { $st = $script:SyncedSt; Write-Log 'sync wait reused (just synced)' }
         else { $st = Get-Pending $true }
@@ -407,14 +414,108 @@ function Set-Sync([bool]$on) {
     else { Say "Offline: sync paused. dvcl tracks your changes by scanning the folder. Changelists and local shelves keep working." 'Yellow' }
 }
 
-function Get-Latest {
-    $r = Invoke-Dv @('update')
+# Diversion downloading the branch's files into the workspace (get latest, or newer commits coming in
+# when sync resumes): pausing then cuts the download and leaves files half updated
+$script:DvDownload = '^Inbound changes|^Downloading |syncing to commit'
+$script:DownloadWaitMin = 60
+function Sleep-Pumped([int]$ms) {
+    if (-not $script:PumpUi) { Start-Sleep -Milliseconds $ms; return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $ms) { & $script:PumpUi; Start-Sleep -Milliseconds 40 }
+}
+function Download-Line { $r = Invoke-Dv (Status-Args $false) $true $true; return [string]$r.Download }
+# Waits (up to $maxMin) until Diversion downloads nothing. $true = nothing (left) to download.
+function Wait-Download([int]$maxMin = $script:DownloadWaitMin) {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $last = -1
+    while ($true) {
+        $dl = Download-Line
+        if (-not $dl) { if ($last -ge 0) { Write-Log ('download wait: done after ' + [int]$sw.Elapsed.TotalSeconds + ' s') }; return $true }
+        Touch-OnlineMark
+        $min = [int][Math]::Floor($sw.Elapsed.TotalMinutes)
+        if ($min -ne $last) { $last = $min; Say ("Diversion is still downloading the branch's files (" + $min + " min): " + $dl.Trim()) 'Gray'; Write-Log ('download wait: ' + $min + ' min: ' + $dl.Trim()) }
+        if ($sw.Elapsed.TotalMinutes -ge $maxMin) { return $false }
+        Sleep-Pumped 10000
+    }
+}
+
+# Get latest. $resolution for files changed both here and on the branch: '' = Diversion stops and
+# changes nothing of them, 'accept-incoming' = the branch's version, 'keep-current' = the version here.
+function Get-Latest([string]$resolution = '') {
+    $a = @('update'); if ($resolution) { $a += @('--conflict_resolution', $resolution) }
+    $r = Invoke-Dv $a
     if ($r.Code -ne 0) {
+        $t = ($r.Lines -join ' ')
         # nothing to get is not a failure
-        if (($r.Lines -join ' ') -match 'already up.to.date') { Say "Already up to date." 'Green'; return }
-        Fail ("dv update failed: " + ($r.Lines -join ' '))
+        if ($t -match 'already up.to.date') { Say "Already up to date." 'Green'; return }
+        if ($t -match 'onflicts were found') {
+            $url = ''; if ($t -match '(https?://\S+)') { $url = $Matches[1].TrimEnd('.', ',') }
+            Fail ("Get latest stopped: files changed both here and on the branch. Nothing of yours was lost. Choose which version each one keeps: window Get latest, or dvcl get --take-incoming / --keep-mine [@list]. Or resolve in Diversion (Current = yours, Incoming = the branch's)" + $(if ($url) { ': ' + $url } else { '.' }))
+        }
+        Fail ("dv update failed: " + $t)
     }
     Say "Got latest from the branch." 'Green'
+}
+
+# Files changed here (pending) that the branch also changed after the workspace's commit.
+# $incoming: Incoming-Detail rows (or paths). One row per file: Path, Mine (kind here), Theirs (row).
+function Get-Clashes($pending, $incoming) {
+    $inc = @{}
+    foreach ($x in @($incoming)) { if ($null -eq $x) { continue }; $p = $(if ($x -is [string]) { $x } else { [string]$x.Path }); $inc[$p.ToLowerInvariant()] = $x }
+    $res = New-Object System.Collections.ArrayList
+    if ($inc.Count -eq 0) { return ,$res.ToArray() }
+    foreach ($p in @($pending)) {
+        $hit = $null
+        foreach ($q in @($p.Path, $p.Old)) { if ($q -and $inc.ContainsKey(([string]$q).ToLowerInvariant())) { $hit = $inc[([string]$q).ToLowerInvariant()]; break } }
+        if ($null -ne $hit) { [void]$res.Add([pscustomobject]@{ Path = [string]$p.Path; Mine = (Kind-Letter $p.Kind); Theirs = $hit }) }
+    }
+    return ,$res.ToArray()
+}
+
+# Copies these files as they are now to .dvcl\get-backup\<time>-<what>\ (same folders) + files.txt.
+# Files not on disk (deleted here) are skipped. A file that cannot be read stops it (nothing changed yet).
+# The 20 newest backups are kept. Returns the folder, '' when there was nothing to copy.
+function Backup-Files([string[]]$paths, [string]$what) {
+    $base = [System.IO.Path]::Combine($script:Root, '.dvcl', 'get-backup')
+    $dir = Join-Path $base ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + (([string]$what) -replace '[^\w-]', ''))
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in @($paths)) {
+        if (-not $rel) { continue }
+        $src = Full-Path $rel
+        if (-not [System.IO.File]::Exists($src)) { continue }
+        $dst = [System.IO.Path]::Combine([string[]](@($dir) + ($rel -split '/')))
+        try { [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($dst)); [System.IO.File]::Copy($src, $dst, $true) }
+        catch { Fail ("could not copy " + $rel + " before getting latest (" + $_.Exception.Message + "): nothing was updated. Close the program that holds it (Unreal: save and close), then try again.") }
+        $list.Add($rel)
+    }
+    if ($list.Count -eq 0) { return '' }
+    [System.IO.File]::WriteAllLines((Join-Path $dir 'files.txt'), [string[]]$list, $script:Utf8)
+    Write-Log ('backup ' + $what + ': ' + $list.Count + ' file(s) to ' + $dir)
+    $old = @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 20)
+    foreach ($o in $old) { Remove-Item -LiteralPath $o.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    return $dir
+}
+
+# Get latest with files changed both here and on the branch ($clashes from Get-Clashes, copied first
+# to $backup). $mine: the paths that keep the version here; all others take the branch's version.
+function Get-LatestResolved($clashes, [string[]]$mine, [string]$backup) {
+    $clashes = @($clashes)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in @($mine)) { if ($m) { [void]$set.Add([string]$m) } }
+    $keep = @($clashes | Where-Object { $set.Contains($_.Path) })
+    if ($clashes.Count -eq 0) { Get-Latest; return }
+    if ($keep.Count -eq $clashes.Count) { Get-Latest 'keep-current'; Say ("Kept your version of the " + $keep.Count + " file(s) the branch also changed (still pending: your next submit puts them on top).") 'Green'; return }
+    Get-Latest 'accept-incoming'
+    $n = 0
+    foreach ($c in $keep) {
+        $dst = Full-Path $c.Path
+        if ($c.Mine -eq 'D') { if ([System.IO.File]::Exists($dst)) { [System.IO.File]::Delete($dst) }; $n++; continue }
+        $src = $(if ($backup) { [System.IO.Path]::Combine([string[]](@($backup) + ($c.Path -split '/'))) } else { '' })
+        if (-not $src -or -not [System.IO.File]::Exists($src)) { Say ("   not put back (no copy of yours): " + $c.Path) 'Yellow'; continue }
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($dst))
+        [System.IO.File]::Copy($src, $dst, $true); $n++
+        Write-Log ('get: kept mine ' + $c.Path)
+    }
+    Say ("Took the branch's version of " + ($clashes.Count - $keep.Count) + " file(s)" + $(if ($keep.Count) { ", kept yours for " + $n } else { '' }) + "." + $(if ($backup) { " Your versions before: " + $backup } else { '' })) 'Green'
 }
 # Offline record = the folder snapshot dvcl compares against while sync is paused (baseline.tsv) and the
 # commit it was taken at. Taken at another commit than the workspace's: the list shows false changes.
@@ -555,6 +656,7 @@ function Kind-Letter([string]$k) {
     $c = $script:KindCache[$k]; if ($c) { return $c }
     $c = Kind-LetterOf $k; if ($null -ne $k) { $script:KindCache[$k] = $c }; return $c
 }
+function Kind-Word([string]$k) { switch (Kind-Letter $k) { 'A' { 'added' } 'M' { 'modified' } 'D' { 'deleted' } 'R' { 'renamed' } '!' { 'conflict' } default { 'changed' } } }
 function Kind-LetterOf([string]$k) {
     switch -regex ($k) { '^[AMDR!]$' { $k.ToUpperInvariant() } '^New|^Add' { 'A' } '^Mod|^Chang' { 'M' } '^Del|^Rem' { 'D' } '^Ren|^Mov' { 'R' } '^Conf' { '!' } default { '?' } }
 }
@@ -1094,6 +1196,30 @@ function Move-ToCL([string]$name, $items) {
     Say ("Moved " + @($items).Count + " file(s) to '" + $name + "'") 'Green'
 }
 
+# Files of a submit the branch changed after the workspace's commit (Incoming-Detail rows)
+$script:CheckOutOfDate = $true
+function Find-OutOfDate($items) {
+    $st = Get-Pending $false
+    return (Get-Clashes $items @(Incoming-Detail $st.Commit) | ForEach-Object { $_.Theirs })
+}
+# "4.74 GB in 671 file(s); 13 over 50 MB (largest X, 50.3 MB)": what a submit adds to the history
+function Format-Bytes([double]$b) {
+    $ic = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($b -ge 1GB) { return ($b / 1GB).ToString('0.00', $ic) + ' GB' }; if ($b -ge 1MB) { return ($b / 1MB).ToString('0.0', $ic) + ' MB' }
+    if ($b -ge 1KB) { return ($b / 1KB).ToString('0', $ic) + ' KB' }; return ([string][int64]$b + ' B')
+}
+function Size-Summary($items) {
+    $tot = [double]0; $n = 0; $big = New-Object System.Collections.ArrayList
+    foreach ($p in @($items)) {
+        try { $fi = New-Object System.IO.FileInfo((Full-Path $p.Path)); if (-not $fi.Exists) { continue } } catch { continue }
+        $tot += $fi.Length; $n++
+        if ($fi.Length -gt 50MB) { [void]$big.Add([pscustomobject]@{ Path = [string]$p.Path; Len = [double]$fi.Length }) }
+    }
+    $t = (Format-Bytes $tot) + ' in ' + $n + ' file(s)'
+    if ($big.Count) { $top = @($big | Sort-Object Len -Descending)[0]; $t += '; ' + $big.Count + ' over 50 MB (largest ' + $top.Path + ', ' + (Format-Bytes $top.Len) + ')' }
+    return $t
+}
+
 # Commits exactly these items. $clName: the changelist they came from ('default' or a name).
 # $pending (optional): the pending list used to pick the items; the changelist is closed
 # when none of its remaining entries is pending (its not-pending entries go with it).
@@ -1101,6 +1227,10 @@ function Submit-Items([string]$clName, $items, [string]$desc, $pending = $null) 
     $desc = ([string]$desc).Trim()
     if (-not $desc) { Fail "a description is required to submit" }
     if (@($items).Count -eq 0) { Fail "nothing to submit" }
+    if ($script:CheckOutOfDate) {
+        $od = @(Find-OutOfDate $items)
+        if ($od.Count) { $f = $od[0]; Fail ("not submitted: " + $od.Count + " file(s) changed on the branch after your workspace's commit (" + $f.Path + ": " + $f.Commit + " by " + $f.Author + ", " + $f.Date + $(if ($od.Count -gt 1) { ', ...' } else { '' }) + "). Submitting would put yours over that version unseen. Get latest first (it asks which version each file keeps), then submit.") }
+    }
     $plan = Commit-Plan $items $pending
     $nb = @($plan.Batches).Count
     if ($nb -gt 1) { Say ([string]@($items).Count + ' paths: too many for one command line, submitted as ' + $nb + ' Diversion commits (part i/' + $nb + ').') 'Yellow' }
@@ -1269,7 +1399,7 @@ function Incoming-Detail([string]$wsCommit) {
     # oldest first, so the newest commit of a file wins
     foreach ($c in @(@(Parse-Log $r.Lines | Where-Object { $_.Num -gt $ws }) | Sort-Object Num)) {
         $s = Invoke-Dv @('show', $c.Id, '--name-status', '--color', 'never') $true
-        foreach ($f in @(Parse-ShowFiles $s.Lines)) { $h[$f.Path.ToLowerInvariant()] = [pscustomobject]@{ Path = $f.Path; Commit = $c.Id; Author = $c.Author; Date = (Format-CommitDate $c.Date); Desc = (($c.Desc -split "`n")[0]) } }
+        foreach ($f in @(Parse-ShowFiles $s.Lines)) { $h[$f.Path.ToLowerInvariant()] = [pscustomobject]@{ Path = $f.Path; Kind = $f.Kind; Commit = $c.Id; Author = $c.Author; Date = (Format-CommitDate $c.Date); Desc = (($c.Desc -split "`n")[0]) } }
     }
     $h.Values   # streamed
 }
@@ -1524,6 +1654,13 @@ function Read-OnlineMark {
 }
 # Pause now, without waiting for uploads to finish (the pending list is read as it is)
 function Pause-Now([string]$why) {
+    $dl = Download-Line
+    if ($dl) {
+        Write-Log ('stay offline: not paused (' + $why + '): Diversion is downloading: ' + $dl.Trim())
+        if (-not $script:PauseSkipSaid) { $script:PauseSkipSaid = $true; Say ("Stay offline: sync left on while Diversion downloads the branch's files (" + $dl.Trim() + "), paused after.") 'Gray' }
+        return
+    }
+    $script:PauseSkipSaid = $false
     $r = Invoke-Dv @('workspace', 'pause')
     if ($r.Code -ne 0 -and ($r.Lines -join ' ') -notmatch 'already') { Fail ("dv workspace pause failed: " + ($r.Lines -join ' ')) }
     $st = Get-Pending $false

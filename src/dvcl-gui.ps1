@@ -767,7 +767,9 @@ function Show-SubmitDialog([string]$clName, [string]$desc, $items) {
         if ($cl.CheckedIndices.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show($d, 'No file checked.', 'Submit', 'OK', 'Warning'); return }
         $d.DialogResult = 'OK'; $d.Close()
     })
-    $d.Controls.Add($cl); $d.Controls.Add($l2); $d.Controls.Add($tb); $d.Controls.Add($l); $d.Controls.Add($bar)
+    $sz = New-Object System.Windows.Forms.Label; $sz.Dock = 'Bottom'; $sz.Height = 22; $sz.TextAlign = 'MiddleLeft'
+    $sz.Text = 'Size: ' + (Size-Summary $items)
+    $d.Controls.Add($cl); $d.Controls.Add($l2); $d.Controls.Add($tb); $d.Controls.Add($l); $d.Controls.Add($sz); $d.Controls.Add($bar)
     $d.CancelButton = $ca
     $d.Add_Shown({ $ok.Left = $bar.ClientSize.Width - 200; $ca.Left = $bar.ClientSize.Width - 100; $tb.Focus() })
     Theme-Walk $d
@@ -1829,20 +1831,86 @@ function Do-GetLatest {
     Begin-Op 'Getting latest'
     try {
     if (-not (Ensure-Online 'Get latest')) { Back-Offline; return }
-    $script:Incoming = @()
+    $script:Incoming = @(); $script:GlDetail = @(); $script:GlClash = @(); $script:GlMine = @(); $script:GlBk = ''
     try {
-        Run-Busy { $script:Incoming = @(Incoming-Files $script:WsCommit) } 'Listing the incoming files'
-        # incoming files you also changed: Diversion merges them or marks conflicts; say so first
-        $pend = @{}; foreach ($p in @($script:Pending)) { $pend[([string]$p.Path).ToLowerInvariant()] = 1 }
-        $clash = @(@($script:Incoming) | Where-Object { $pend.ContainsKey(([string]$_).ToLowerInvariant()) })
-        if ($clash.Count -and -not (Ask-YesNo ([string]$clash.Count + " incoming file(s) also have your own changes:`r`n" + ((@($clash) | Select-Object -First 8) -join "`r`n") + $(if ($clash.Count -gt 8) { "`r`n..." } else { '' }) + "`r`n`r`nDiversion merges them or marks them as conflicts. To be safe, shelve them first.`r`n`r`nGet latest anyway?") 'Get latest')) { return }
+        Run-Busy { $script:GlDetail = @(Incoming-Detail $script:WsCommit); $script:Incoming = @($script:GlDetail | ForEach-Object { $_.Path }) } 'Listing the incoming files'
+        # files you changed that the branch changed too: you choose which version each one keeps
+        $script:GlClash = Get-Clashes @($script:Pending) $script:GlDetail
+        if ($script:GlClash.Count) {
+            $m = Show-ResolveDialog $script:GlClash
+            if ($null -eq $m) { Say 'Get latest cancelled: nothing changed.' 'Gray'; return }
+            $script:GlMine = @($m)
+        }
         if (-not (Ue-Prepare $script:Incoming 'Get latest')) { return }
         try {
-            Run-Busy { Get-Latest; Say ("Got " + $script:Incoming.Count + " changed file(s). Your pending changes were kept.") 'Gray'; Refresh-Record; $script:IncomingIdx = @{}; $script:IncomingFor = '' } 'Getting latest'
+            Run-Busy {
+                if ($script:GlClash.Count) { $script:GlBk = Backup-Files @($script:GlClash | ForEach-Object { $_.Path }) 'get' }
+                Get-LatestResolved $script:GlClash $script:GlMine $script:GlBk
+                Say ("Got " + $script:Incoming.Count + " changed file(s).") 'Gray'
+                Refresh-Record; $script:IncomingIdx = @{}; $script:IncomingFor = ''
+            } 'Getting latest'
         } finally { Ue-Finish $script:Incoming }
     } finally { Back-Offline }
     Refresh-All
     } finally { End-Op }
+}
+
+# Get latest, files changed both here and on the branch: which version each one keeps. Your versions
+# of all of them are copied first (.dvcl\get-backup), whatever is chosen. Returns the paths that keep
+# yours (empty: all take the branch's), $null = cancelled (nothing done).
+function Show-ResolveDialog($clashes) {
+    $clashes = @($clashes)
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text = 'Get latest: files changed here and on the branch'; $d.Font = $fontUi; $d.StartPosition = 'CenterParent'
+    $d.Width = 1000; $d.Height = 520; $d.MinimumSize = New-Object System.Drawing.Size(660, 320); $d.ShowInTaskbar = $false
+    $top = New-Object System.Windows.Forms.Label; $top.Dock = 'Top'; $top.Height = 58; $top.Padding = New-Object System.Windows.Forms.Padding(6)
+    $top.Text = [string]$clashes.Count + " file(s) you changed were changed on the branch too. Choose which version each one keeps (double-click a row to switch it).`r`nWhatever you choose, your versions are copied to .dvcl\get-backup first. A file that keeps yours stays pending: your next submit puts it on top of the branch's."
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Dock = 'Fill'; $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.MultiSelect = $true; $lv.HideSelection = $false
+    [void]$lv.Columns.Add('Keeps', 110); [void]$lv.Columns.Add('File', 390); [void]$lv.Columns.Add('Here', 210); [void]$lv.Columns.Add('On the branch', 270)
+    foreach ($c in $clashes) {
+        $it = New-Object System.Windows.Forms.ListViewItem("Branch's")
+        [void]$it.SubItems.Add([string]$c.Path)
+        $o = Owner-Of $c.Path
+        $here = (Kind-Word $c.Mine) + $(if ($o) { ', #' + $o.id + ' ' + $o.name } else { ', default' })
+        try { $fi = New-Object System.IO.FileInfo((Full-Path $c.Path)); if ($fi.Exists) { $here += ', ' + $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm') } } catch {}
+        [void]$it.SubItems.Add($here)
+        $t = $c.Theirs
+        $th = $(if ($t -is [string]) { 'changed' } else { (Kind-Word ([string]$t.Kind)) + ' by ' + $t.Author + ', ' + $t.Date + ' (' + $t.Commit + ')' + $(if ($t.Desc) { ': ' + $t.Desc } else { '' }) })
+        [void]$it.SubItems.Add($th)
+        $it.Tag = [string]$c.Path
+        [void]$lv.Items.Add($it)
+    }
+    $bar = New-Object System.Windows.Forms.FlowLayoutPanel; $bar.Dock = 'Bottom'; $bar.Height = 40; $bar.FlowDirection = 'RightToLeft'; $bar.Padding = New-Object System.Windows.Forms.Padding(6)
+    $bCa = New-Object System.Windows.Forms.Button; $bCa.Text = 'Cancel'; $bCa.DialogResult = 'Cancel'
+    $bOk = New-Object System.Windows.Forms.Button; $bOk.AutoSize = $true
+    $bAllM = New-Object System.Windows.Forms.Button; $bAllM.Text = 'All yours'; $bAllM.AutoSize = $true
+    $bAllT = New-Object System.Windows.Forms.Button; $bAllT.Text = "All branch's"; $bAllT.AutoSize = $true
+    $bSelM = New-Object System.Windows.Forms.Button; $bSelM.Text = 'Selected: yours'; $bSelM.AutoSize = $true
+    $bSelT = New-Object System.Windows.Forms.Button; $bSelT.Text = "Selected: branch's"; $bSelT.AutoSize = $true
+    $bar.Controls.AddRange(@($bCa, $bOk, $bAllM, $bAllT, $bSelM, $bSelT))
+    $upd = {
+        $nm = @($lv.Items | Where-Object { $_.Text -eq 'Yours' }).Count
+        $bOk.Text = 'Get latest (' + ($lv.Items.Count - $nm) + " branch's, " + $nm + ' yours)'
+    }
+    $set = {
+        param($rows, [bool]$mine)
+        foreach ($r in @($rows)) { if ($mine) { $r.Text = 'Yours'; $r.ForeColor = [System.Drawing.Color]::DarkOrange } else { $r.Text = "Branch's"; $r.ForeColor = $lv.ForeColor } }
+        & $upd
+    }
+    $bAllM.Add_Click({ & $set @($lv.Items) $true })
+    $bAllT.Add_Click({ & $set @($lv.Items) $false })
+    $bSelM.Add_Click({ & $set @($lv.SelectedItems) $true })
+    $bSelT.Add_Click({ & $set @($lv.SelectedItems) $false })
+    $lv.Add_DoubleClick({ foreach ($r in @($lv.SelectedItems)) { & $set @($r) ($r.Text -ne 'Yours') } })
+    $bOk.Add_Click({ $d.DialogResult = 'OK'; $d.Close() })
+    $d.Controls.Add($lv); $d.Controls.Add($top); $d.Controls.Add($bar); $d.CancelButton = $bCa
+    & $upd
+    Theme-Walk $d
+    if ($d.ShowDialog($form) -ne 'OK') { return $null }
+    $mine = @($lv.Items | Where-Object { $_.Text -eq 'Yours' } | ForEach-Object { [string]$_.Tag })
+    Write-Log ('get: resolve dialog: ' + $mine.Count + ' of ' + $clashes.Count + ' keep yours')
+    return ,$mine
 }
 
 # ---- branches (window): switch / new / merge, online only for that action, as the command line
@@ -3068,6 +3136,8 @@ $form.Add_Shown({
     if ($settings.max -and -not $SelfCheck -and -not $Shot) { $form.WindowState = 'Maximized' }
     # dv / Unreal calls keep the window working (repaint, scroll, browse) while they run
     if (-not $script:SyncMode) { $script:PumpUi = { [System.Windows.Forms.Application]::DoEvents() } }
+    # going offline waits at most 5 min for a download in progress (then the stay-offline timer pauses after it)
+    $script:DownloadWaitMin = 5
     if (-not $SelfCheck -and -not $Shot) { $saveTimer.Start(); $fsTimer.Start(); $safeTimer.Start() }
     if ($Shot -or $settings.ui -ne 'light') { Apply-Theme $true $false }   # dark unless chosen light (screenshot: dark)
     if (-not $SelfCheck -and -not $Shot) { $watchTimer.Start() }

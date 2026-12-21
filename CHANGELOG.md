@@ -2,6 +2,14 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.40.0 - 2026-12-21
+
+- Get latest when files you changed were changed on the branch too: you choose, per file, the branch's version or yours (window: a list with all / selected / double-click; command line: `dvcl get` stops and lists them, then `--take-incoming`, `--keep-mine`, or `--keep-mine @list`). Your versions are copied to `.dvcl\get-backup` first, whatever you choose. Before, Diversion stopped with a merge to resolve on its site.
+- Never offline in the middle of a download: going offline waits until Diversion has downloaded the branch's files (window up to 5 minutes, then the stay-offline timer pauses after it; command line up to 60), and the stay-offline pause waits too. Pausing mid-download left files half updated.
+- A submit is refused when one of its files changed on the branch after your workspace's commit: get latest first.
+- A submit shows the size it adds to the history and the files over 50 MB (window: under the file list).
+- [What dvcl does when...](docs/situations.md): every situation (get latest, submit, changelists, offline, branches) and what is planned.
+
 ## 0.39.1 - 2026-12-21
 
 - Changelists hold files only. Diversion lists a new folder as one entry; dvcl now lists the files under it (the ignore rules applied), online and offline. A changelist entry that was a folder made a submit commit everything under it, files other changelists held included.

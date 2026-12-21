@@ -12,6 +12,7 @@ Changelists for [Diversion](https://diversion.dev). [Site](https://mapmodelers.g
 - Stay offline (default): sync is on only during an action, never left on, even if dvcl is killed mid-way.
 - Local and Depot trees, state icons, path bars. Drop a file on a tree to find it.
 - Submitted and History: commits, their files, what you have not got yet.
+- Get latest asks which version wins for files changed both here and on the branch (yours are copied first); a submit never goes over a newer version unseen. [What dvcl does when...](docs/situations.md)
 - Unreal: revert, unshelve and get latest without restarting the editor (dvcl link plugin: Tools > Unreal link, install once).
 - Branches: list, create, switch safely (pending work is never carried over by accident), merge; changelists remember their branch.
 - Unreal revision control "dvcl": file states in the Content Browser, dvcl changelists in Unreal's Changelists window, Revert and Submit from Unreal, offline, no login (pick dvcl in Revision Control > Connect).
