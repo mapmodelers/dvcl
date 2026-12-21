@@ -9,6 +9,7 @@
 #   probe         read-only Diversion command help (dv log / branch / merge / show), to tests\probe-dv.log
 #   timings       where the time goes: dv call durations from the workspace's dvcl log, to tests\timings.log
 #   release       'full', then commit + tag (VERSION) + push, only if all pass and no private word is staged
+#   publish       selftest, then the release's commit + tag + push (after a 'release' whose checks all passed)
 #   selftest      selftest only (the dvcl window is left as it is)
 #   fix-folders-dry  what 'dvcl fix-folders' would change in the workspace (read only), to tests\fix-folders.log
 #   push-branch   selftest, then commit to the branch named in _run\branch.txt (message _run\commit-message.txt)
@@ -124,11 +125,25 @@ function Do-Publish {
     Push-Location $RepoDir
     try {
         Remove-Item -LiteralPath VERSION.new, VERSION.tmp -Force -ErrorAction SilentlyContinue
+        if (git tag -l ('v' + $ver)) { throw ('tag v' + $ver + ' exists already: bump VERSION') }
+        # work pushed to a branch (push-branch): main moves to it, fast-forward only, and the release is made on main
+        $cur = ([string](git rev-parse --abbrev-ref HEAD)).Trim()
+        if ($cur -ne 'main') {
+            # main moves to this commit (only if that is a fast-forward), then main is checked out: same
+            # commit, so changes not committed yet stay in the folder and go into the release commit
+            git merge-base --is-ancestor main HEAD 2>&1 | Out-Null
+            if ($LASTEXITCODE) { throw ('main cannot fast-forward to ' + $cur + ': not released') }
+            git branch -f main HEAD 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'moving main failed' }
+            git checkout -q main 2>&1 | Out-Null; if ($LASTEXITCODE) { throw ('checkout main failed (on ' + $cur + ')') }
+        }
         git add -A 2>&1 | Out-Null
         $h = @(git diff --cached -U0 | Select-String -Pattern ('^\+.*(' + $words + ')'))
         if ($h.Count) { git reset -q 2>&1 | Out-Null; throw ([string]$h.Count + ' staged line(s) hold a private word: not committed') }
-        if (-not (git diff --cached --name-only)) { throw 'nothing to commit' }
-        git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' }
+        # everything main gets since the last release, committed on a branch included
+        $prevTag = ([string](git describe --tags --abbrev=0 2>$null)).Trim()
+        if ($prevTag) { $h2 = @(git diff $prevTag -U0 | Select-String -Pattern ('^\+.*(' + $words + ')')); if ($h2.Count) { throw ([string]$h2.Count + ' line(s) since ' + $prevTag + ' hold a private word: not released') } }
+        if (git diff --cached --name-only) { git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' } }
+        elseif ($prevTag -and -not (git diff $prevTag --name-only)) { throw 'nothing new since the last release' }
         git tag ('v' + $ver); git push origin main --tags 2>&1 | Out-Null
         if ($LASTEXITCODE) { git push origin main --tags 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'push failed' } }
         Remove-Item -LiteralPath (Join-Path $RunDir 'release-message.txt') -Force -ErrorAction SilentlyContinue
@@ -179,5 +194,6 @@ $actions = @{
     'selftest'     = { [void](Step 'selftest' { Do-Selftest }) }
     'fix-folders-dry' = { [void](Step 'fix-folders-dry' { Do-FixFoldersDry }) }
     'push-branch'  = { if (Step 'selftest' { Do-Selftest }) { [void](Step 'push-branch' { Do-PushBranch }) } }
+    'publish'      = { if (Step 'selftest' { Do-Selftest }) { [void](Step 'publish' { Do-Publish }) } }
     'release'      = { if (Run-Full) { [void](Step 'publish' { Do-Publish }) }; [void](Step 'restart' { Do-Restart }) }
 }
