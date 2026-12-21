@@ -529,6 +529,11 @@ function Resolve-ClArg([string]$a) {
     $c = Find-CL $a; if (-not $c) { Fail ("no changelist '" + $a + "'") }
     return $c.name
 }
+# Files with your own changes among these (an unshelve would overwrite them)
+function Mine-Overwritten([string[]]$paths) {
+    $pend = Path-Set @((Current-Pending).Files | ForEach-Object { $_.Path })
+    return ,@(@($paths) | Where-Object { $_ -and $pend.Contains([string]$_) })
+}
 function Path-Set($paths) {
     $s = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($p in @($paths)) { [void]$s.Add([string]$p) }
@@ -816,12 +821,16 @@ try {
             $shs = @(@($map[$cl.ToLowerInvariant()]) | Where-Object { $_ } | Sort-Object { Shelf-Stamp $_ } -Descending)
             if ($shs.Count -eq 0) { Fail ("changelist '" + $cl + "' has no shelf") }
             $done = New-Object System.Collections.ArrayList
+            # files with your own changes it overwrites: your versions copied first (Unreal asked already)
+            $usPend = Path-Set @((Current-Pending).Files | ForEach-Object { $_.Path })
             try {
                 # newest shelf first: a file shelved twice comes from the newest
                 foreach ($sh in $shs) {
                     $take = @(@($sh.Files) | Where-Object { $_ -and ($null -eq $left -or $left.Contains($_.Path)) })
                     if ($take.Count -eq 0) { continue }
                     $paths = [string[]]@($take | ForEach-Object { $_.Path })
+                    $ow = @($paths | Where-Object { $usPend.Contains($_) })
+                    if ($ow.Count) { $bk = Backup-Files $ow 'unshelve'; if ($bk) { Say ("Your versions of " + $ow.Count + " file(s) copied to " + $bk) 'Gray' } }
                     if ($sh.Local) { Apply-LocalShelf $sh.Id $paths; foreach ($t in $take) { [void]$done.Add($t) } }
                     else {
                         $script:UsSh = $sh; $script:UsPaths = $paths; $script:UnDone = $null
@@ -968,11 +977,24 @@ try {
         'unshelve' {
             if (-not $argv[0]) { Fail "usage: dvcl unshelve <shelf name or id> [<cl>]" }
             $loc = @(Get-LocalShelves | Where-Object { $_.Id -ieq $argv[0] })
-            if ($loc.Count) { $sh = $loc[0]; Apply-LocalShelf $sh.Id; $done = @($sh.Files) }
+            # files with your own changes it overwrites: asked, then your versions copied first
+            $script:UnYes = $yes
+            $guard = {
+                param([string[]]$paths)
+                $m = Mine-Overwritten $paths
+                if ($m.Count -eq 0) { return }
+                foreach ($x in ($m | Select-Object -First 12)) { Say ("   " + $x) }
+                if ($m.Count -gt 12) { Say ("   ... and " + ($m.Count - 12) + " more") }
+                Confirm-Or-Exit ("Unshelving overwrites these " + $m.Count + " file(s) that have your own changes (yours are copied to .dvcl\get-backup first). Go on?") $script:UnYes
+                $bk = Backup-Files $m 'unshelve'; if ($bk) { Say ("Your versions copied to " + $bk) 'Gray' }
+            }
+            if ($loc.Count) { $sh = $loc[0]; & $guard @($sh.Files | ForEach-Object { $_.Path }); Apply-LocalShelf $sh.Id; $done = @($sh.Files) }
             else {
                 $sh = @(Get-Shelves | Where-Object { $_.Id -ieq $argv[0] -or $_.Name -ieq $argv[0] })
                 if ($sh.Count -eq 0) { Fail ("no shelf '" + $argv[0] + "' (dvcl shelves)") }
                 $sh = $sh[0]; $script:UnDone = $null
+                $sf = Read-ShelfFiles $sh.Id; if ($null -eq $sf) { $sf = Fetch-ShelfFiles $sh.Id }
+                if ($sf) { & $guard @($sf | ForEach-Object { $_.Path }) }
                 With-Sync { $script:UnDone = Apply-DvShelf $sh $null }
                 $done = @($script:UnDone)
             }

@@ -1050,12 +1050,17 @@ function Do-Unshelve($sh, [string]$cl, [string[]]$only) {
     $mine = @($files | Where-Object { $script:PendingByPath.ContainsKey($_.Path) } | ForEach-Object { $_.Path })
     if ($mine.Count) {
         $list = ($mine | Select-Object -First 12) -join "`r`n"; if ($mine.Count -gt 12) { $list += "`r`n... and " + ($mine.Count - 12) + " more" }
-        if (-not (Ask-YesNo ("These " + $mine.Count + " file(s) have your own changes; unshelving overwrites them:`r`n`r`n" + $list) 'Unshelve')) { return }
+        if (-not (Ask-YesNo ("These " + $mine.Count + " file(s) have your own changes; unshelving overwrites them (yours are copied to .dvcl\get-backup first):`r`n`r`n" + $list) 'Unshelve')) { return }
     }
     Begin-Op ('Unshelving ' + $(if ($sh.Local) { $sh.Id } else { $sh.Name }) + ' into ' + $(if ($cl -ieq 'default') { 'default' } else { (CL-Label (Find-CL $cl)) }))
     try {
     # asked first: Unreal only lets go of the files once the answer is yes
     if (-not (Ue-Prepare $writes 'Unshelve')) { return }
+    if ($mine.Count) {
+        $script:UnMine = $mine; $script:UnBkOk = $false
+        Run-Busy { $bk = Backup-Files $script:UnMine 'unshelve'; if ($bk) { Say ('Your versions copied to ' + $bk) 'Gray' }; $script:UnBkOk = $true } 'Copying your versions'
+        if (-not $script:UnBkOk) { Ue-Finish $writes; return }
+    }
     $script:UnSh = $sh; $script:UnOnly = $only; $script:UnCl = $cl; $script:UnDone = $null
     try {
         if ($sh.Local) {
@@ -1907,6 +1912,8 @@ function Show-ResolveDialog($clashes) {
     $d.Controls.Add($lv); $d.Controls.Add($top); $d.Controls.Add($bar); $d.CancelButton = $bCa
     & $upd
     Theme-Walk $d
+    # self-check: drives the dialog itself (select, click), no user needed
+    if ($script:ResolveAuto) { $d.Add_Shown({ & $script:ResolveAuto $d $lv $bSelM $bCa $bOk }) }
     if ($d.ShowDialog($form) -ne 'OK') { return $null }
     $mine = @($lv.Items | Where-Object { $_.Text -eq 'Yours' } | ForEach-Object { [string]$_.Tag })
     Write-Log ('get: resolve dialog: ' + $mine.Count + ' of ' + $clashes.Count + ' keep yours')
@@ -3221,6 +3228,15 @@ function Run-GuiSelfCheck {
         C 'file state: in a changelist with no change = C, locked + newer marks, hover card says it all' ($fs.Kind -eq 'C' -and $fs.Flags -eq 'LO' -and $fk -eq 'file-C+LO' -and $icons.Images.ContainsKey($fk) -and $ftip -like '*no change (same as depot)*' -and $ftip -like '*#7 `[job001`] town*' -and $ftip -like '*Locked by sam*' -and $ftip -like '*Newer on*dv.commit.9 by al*Get latest*') ($fk + ' | ' + ($ftip -replace "`r`n", ' / '))
         C 'hover card: shows after a moment (not on every pass), no instant tooltips on the trees' ($cardTimer.Interval -ge 1000 -and -not $tv.ShowNodeToolTips -and -not $tvLocal.ShowNodeToolTips -and -not $tvDepot.ShowNodeToolTips -and -not $vSub.Files.ShowItemToolTips)
         C 'branch switch: checklist dialog and checks in place' ((Get-Command Show-SwitchCheck -ErrorAction SilentlyContinue) -and (Get-Command Get-SwitchCheck -ErrorAction SilentlyContinue) -and $lvBr.Columns[4].Text -eq 'Workspaces on it')
+        # get latest: the per-file choice (dialog driven by the check itself)
+        $rc = @([pscustomobject]@{ Path = 'X/a.uasset'; Mine = 'M'; Theirs = [pscustomobject]@{ Path = 'X/a.uasset'; Kind = 'M'; Commit = 'dv.commit.9'; Author = 'sam'; Date = '2026-12-21 10:00'; Desc = 'x' } }, [pscustomobject]@{ Path = 'X/b.uasset'; Mine = 'D'; Theirs = 'X/b.uasset' })
+        $script:scRes = ''
+        $script:ResolveAuto = { param($dd, $ll, $bm, $bc, $bo) $ll.Items[1].Selected = $true; $bm.PerformClick(); $script:scRes = $bo.Text + ' | ' + $ll.Items[0].Text + ',' + $ll.Items[1].Text + ' | ' + $ll.Items[0].SubItems[3].Text; $bo.PerformClick() }
+        $rm = Show-ResolveDialog $rc
+        $script:ResolveAuto = { param($dd, $ll, $bm, $bc, $bo) $bc.PerformClick() }
+        $rn = Show-ResolveDialog $rc
+        $script:ResolveAuto = $null
+        C 'get latest: files changed on both sides listed with who / when, per-file choice returned, Cancel = nothing' ($null -ne $rm -and @($rm).Count -eq 1 -and @($rm)[0] -eq 'X/b.uasset' -and $script:scRes -like "Get latest (1 branch's, 1 yours) | Branch's,Yours | modified by sam, 2026-12-21 10:00 (dv.commit.9)*" -and $null -eq $rn) ($script:scRes + ' :: ' + (@($rm) -join ','))
         C 'submitted: Workspace column (from the [ws: ...] line dvcl adds)' ($vSub.List.Columns[3].Text -eq 'Workspace' -and $vSub.List.Columns[4].Text -eq 'Description')
         $cln = @($tv.Nodes | Where-Object { $_.Tag -and $_.Tag.Type -eq 'cl' })
         C 'changelists: grey icons, [branch] after the number, default first, plain background' ($cln.Count -ge 1 -and @($cln | Where-Object { $_.ImageKey -notin 'cl', 'cldef' }).Count -eq 0 -and $cln[0].Tag.Name -eq 'default' -and (-not $script:Branch -or [string]$cln[0].Tag.Main -like ('default  `[' + $script:Branch + '`]')) -and $tv.BackColor.ToArgb() -eq $script:Pal.Input.ToArgb()) (($cln | Select-Object -First 3 | ForEach-Object { [string]$_.Tag.Main }) -join ' | ')

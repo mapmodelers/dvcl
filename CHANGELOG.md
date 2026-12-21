@@ -8,6 +8,7 @@ Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 - Never offline in the middle of a download: going offline waits until Diversion has downloaded the branch's files (window up to 5 minutes, then the stay-offline timer pauses after it; command line up to 60), and the stay-offline pause waits too. Pausing mid-download left files half updated.
 - A submit is refused when one of its files changed on the branch after your workspace's commit: get latest first.
 - A submit shows the size it adds to the history and the files over 50 MB (window: under the file list).
+- Unshelve over files you changed: your versions are copied to `.dvcl\get-backup` first (window, command line and Unreal); `dvcl unshelve` asks first (`-y` to skip).
 - [What dvcl does when...](docs/situations.md): every situation (get latest, submit, changelists, offline, branches) and what is planned.
 
 ## 0.39.1 - 2026-12-21

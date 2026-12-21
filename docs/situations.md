@@ -34,6 +34,13 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 | Adding through a folder or a wildcard | Only unassigned files are taken. Files of other changelists stay where they are and are counted (`--take` takes them too). A file named exactly, a #number or Unreal's list moves as asked. |
 | A file of a changelist is no longer pending | Shown as not pending. `dvcl clean` removes such entries. |
 
+## Shelves
+
+| Situation | What dvcl does |
+|---|---|
+| Unshelving over files you changed | Window: it asks first. Command line: `dvcl unshelve` asks (or `-y`). Your versions of those files are copied to `.dvcl\get-backup` first. |
+| A Diversion shelf, only some of its files wanted | The shelf's other files are put back as they were. |
+
 ## Offline (stay offline, the default)
 
 | Situation | What dvcl does |
@@ -51,7 +58,6 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 
 ## Planned
 
-- Unshelve over files you changed: copy yours first and ask, as get latest does.
 - Locks: refuse a submit of a file someone else locked; optional lock when an Unreal asset is first changed.
 - Open Diversion merges shown in the state bar.
 - Back out a commit.
