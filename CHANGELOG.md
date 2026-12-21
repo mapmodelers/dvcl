@@ -2,6 +2,15 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.39.1 - 2026-12-21
+
+- Changelists hold files only. Diversion lists a new folder as one entry; dvcl now lists the files under it (the ignore rules applied), online and offline. A changelist entry that was a folder made a submit commit everything under it, files other changelists held included.
+- `dvcl add` / `move` through a folder or a wildcard take only unassigned files; a file another changelist holds stays there and is counted ("3 file(s) left in #69 ..."). A file named exactly (path, #number, Unreal's list) is moved as before; `--take` takes them all.
+- Folder entries left by older versions: `dvcl fix-folders [cl] [--dry]` turns them into their pending files (files of other changelists stay there). `dvcl clean` and `dvcl add` do it first. `dvcl submit` refuses a changelist that still holds one and says what to run.
+- A split submit whose last part finds nothing left to commit is no longer an error.
+- `dvcl submit` / `submit-files` take the offline record again after the submit, once Diversion shows the new commit (the list could warn that the record was one commit behind).
+- `dvcl <command> --help` shows the help (it created a changelist named "--help"); a changelist name cannot start with "-".
+
 ## 0.39.0 - 2026-11-28
 
 - File state everywhere (Local, Depot, Changelists, commit files): grey icons with a soft badge for the change (new, modified, deleted, renamed, conflict) and C = in a changelist with no change (same as depot), plus small marks: padlock = locked, amber arrow = newer on the branch (Get latest), box = shelved.

@@ -258,7 +258,54 @@ function Read-Status($r) {
         if ($l -notmatch '^\s' -and $l -match 'paus') { $paused = $true }
         if ($l -match 'Working in workspace (.+?)\s*\(dv\.ws\.') { Save-WsName $Matches[1].Trim() }
     }
-    return [pscustomobject]@{ Files = (Parse-Status $r.Lines); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy }
+    return [pscustomobject]@{ Files = (Expand-NewFolders (Parse-Status $r.Lines)); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy }
+}
+
+# Diversion lists a new folder as one entry. dvcl works with files only: a changelist never holds a
+# folder and a submit never commits a whole folder (it would take files other changelists hold).
+# A new folder becomes the files under it that the ignore rules keep (.gitignore / .dvignore at any depth).
+function Expand-NewFolders($files) {
+    $files = @($files)
+    $dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $files) { if ((Kind-Letter $p.Kind) -eq 'A' -and [System.IO.Directory]::Exists((Full-Path $p.Path))) { [void]$dirs.Add($p.Path) } }
+    if ($dirs.Count -eq 0) { return ,$files }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $files) { if (-not $dirs.Contains($p.Path)) { [void]$seen.Add($p.Path) } }
+    $res = New-Object System.Collections.ArrayList
+    $n = 0
+    foreach ($p in $files) {
+        if (-not $dirs.Contains($p.Path)) { [void]$res.Add($p); continue }
+        foreach ($f in (Files-UnderFolder $p.Path)) { if ($seen.Add($f)) { [void]$res.Add([pscustomobject]@{ Index = 0; Kind = 'New'; Path = $f; Old = $null }); $n++ } }
+    }
+    for ($i = 0; $i -lt $res.Count; $i++) { $res[$i].Index = $i + 1 }
+    Write-Log ('status: ' + $dirs.Count + ' new folder(s) listed as their ' + $n + ' file(s)')
+    Write-Timing 'new folders to files' $sw.Elapsed.TotalMilliseconds
+    return ,$res.ToArray()
+}
+
+# Files under a folder of the workspace (relative paths), without the ones the ignore rules hide
+function Files-UnderFolder([string]$dirRel) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $rules = New-Object System.Collections.ArrayList
+    foreach ($r in (Read-Ignore)) { [void]$rules.Add($r) }
+    # ignore files of the folders above it
+    $parts = $dirRel.Split('/'); $cur = ''
+    for ($k = 0; $k -lt $parts.Count - 1; $k++) { if ($cur) { $cur += '/' + $parts[$k] } else { $cur = $parts[$k] }; foreach ($r in (Read-IgnoreFiles $cur)) { [void]$rules.Add($r) } }
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    $stack.Push(@($dirRel, $rules.ToArray()))
+    while ($stack.Count) {
+        $it = $stack.Pop(); $d = [string]$it[0]; $rl = New-Object System.Collections.ArrayList
+        foreach ($r in $it[1]) { [void]$rl.Add($r) }
+        foreach ($r in (Read-IgnoreFiles $d)) { [void]$rl.Add($r) }
+        $ra = $rl.ToArray()
+        $full = Full-Path $d
+        try {
+            foreach ($f in [System.IO.Directory]::GetFiles($full)) { $nm = [System.IO.Path]::GetFileName($f); $rel = $d + '/' + $nm; if (-not (Test-Ignored $rel $nm $false $ra)) { $out.Add($rel) } }
+            foreach ($s in [System.IO.Directory]::GetDirectories($full)) { $nm = [System.IO.Path]::GetFileName($s); $rel = $d + '/' + $nm; if (-not (Test-Ignored $rel $nm $true $ra) -or (Test-CouldBringBack $rel $ra)) { $stack.Push(@($rel, $ra)) } }
+        } catch { Write-Log ('folder not read: ' + $d + ' (' + $_.Exception.Message + ')') }
+    }
+    return ,$out.ToArray()
 }
 
 # This workspace's name as Diversion shows it ("name @ computer"), kept in .dvcl\workspace-name.txt.
@@ -391,7 +438,22 @@ function Refresh-Record {
     Write-Baseline $st.Files $st.Commit $true
     if ($st.Branch) { Save-LastHead $st.Branch $st.Commit }
     Write-Log ('record refreshed at ' + $st.Commit + ', ' + @($st.Files).Count + ' pending from Diversion')
+    # the pause that usually follows reuses this list (else a second wait, which can still show the commit before)
+    $script:SyncedSt = $st; $script:SyncedAt = Get-Date
     Say ("Offline record refreshed at " + $st.Commit + ": " + @($st.Files).Count + " pending file(s), as Diversion lists them.") 'Green'
+}
+
+# Right after a submit dv status can still show the commit before it for a moment: waits (up to $sec)
+# until it shows $id or a later one
+function Wait-Commit([string]$id, [int]$sec = 30) {
+    $want = Commit-Num $id; if ($want -le 0) { return }
+    $t0 = Get-Date
+    while (((Get-Date) - $t0).TotalSeconds -lt $sec) {
+        $st = Get-Pending $false
+        if ((Commit-Num $st.Commit) -ge $want) { return }
+        Start-Sleep -Seconds 2
+    }
+    Write-Log ('workspace still not at ' + $id + ' after ' + $sec + ' s')
 }
 
 # dv log for one path: plain lines for display
@@ -836,6 +898,83 @@ function Select-Pending($pending, [string[]]$specs) {
     return ,@($sel.Values)
 }
 
+# Folder entries a changelist still holds (dvcl before 0.39.1 stored new folders as one entry):
+# entries that are folders on disk with pending files under them
+function Folder-Entries($c, $pending) {
+    $res = New-Object System.Collections.Generic.List[string]
+    foreach ($e in @($c.files)) {
+        $e = [string]$e
+        if (-not [System.IO.Directory]::Exists((Full-Path $e))) { continue }
+        $pre = $e.TrimEnd('/') + '/'
+        foreach ($p in @($pending)) { if (([string]$p.Path).StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) { $res.Add($e); break } }
+    }
+    return ,$res.ToArray()
+}
+
+# Turns folder entries into the pending files under them. A file another changelist holds stays there.
+# A folder entry with no pending file under it is removed (it holds nothing). $only = one changelist.
+# $dry: only says what it would do. Returns one line per changelist changed.
+function Fix-FolderEntries($pending, [string]$only = '', [bool]$dry = $false) {
+    Load-Db
+    $own = Owner-Index
+    $lines = New-Object System.Collections.Generic.List[string]
+    $changed = $false
+    foreach ($c in $script:CLs) {
+        if ($only -and $c.name -ine $only) { continue }
+        $have = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($f in $c.files) { [void]$have.Add([string]$f) }
+        $nf = 0; $taken = 0; $empty = 0; $held = [ordered]@{}
+        for ($i = $c.files.Count - 1; $i -ge 0; $i--) {
+            $e = [string]$c.files[$i]
+            if (-not [System.IO.Directory]::Exists((Full-Path $e))) { continue }
+            $nf++
+            $pre = $e.TrimEnd('/') + '/'
+            $add = New-Object System.Collections.Generic.List[string]; $under = 0
+            foreach ($p in @($pending)) {
+                $pp = [string]$p.Path
+                if (-not $pp.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $under++
+                $o = $own[$pp.ToLowerInvariant()]
+                if ($o -and $o -ne $c) { $k = '#' + $o.id + ' ' + $o.name; if (-not $held.Contains($k)) { $held[$k] = 0 }; $held[$k]++; continue }
+                if ($have.Add($pp)) { $add.Add($pp); $own[$pp.ToLowerInvariant()] = $c }
+            }
+            if ($under -eq 0) { $empty++ }
+            Write-Log ($(if ($dry) { 'fix-folders (dry) ' } else { 'fix-folders ' }) + $c.name + ' : ' + $e + ' -> ' + $add.Count + ' file(s)')
+            $c.files.RemoveAt($i); [void]$have.Remove($e)
+            foreach ($a in $add) { [void]$c.files.Add($a) }
+            $taken += $add.Count; $changed = $true
+        }
+        if ($nf -eq 0) { continue }
+        $t = '#' + $c.id + ' ' + $c.name + ': ' + $nf + ' folder entr' + $(if ($nf -eq 1) { 'y' } else { 'ies' }) + ' -> ' + $taken + ' file(s)'
+        if ($empty) { $t += ', ' + $empty + ' with no pending file removed' }
+        if ($held.Count) { $t += '; left where they are: ' + ((@($held.Keys | ForEach-Object { [string]$held[$_] + ' in ' + $_ })) -join ', ') }
+        $lines.Add($t)
+    }
+    if ($changed -and -not $dry) { Save-Db } elseif ($dry) { Load-Db }
+    return ,$lines.ToArray()
+}
+
+# add / move: which pending files a spec takes. A file named exactly (path, #number) is moved from
+# wherever it is. Through a folder or a wildcard only default's files are taken: a file another
+# changelist holds stays there ($take = take those too). Returns Items + Held ("#id name" -> count).
+function Select-ForAdd($pending, [string[]]$specs, [string]$target, [bool]$take = $false) {
+    Load-Db
+    $own = Owner-Index
+    $sel = [ordered]@{}; $held = [ordered]@{}
+    foreach ($s in @($specs)) {
+        if (-not $s) { continue }
+        $hits = Select-Pending $pending @($s)
+        $n = Norm $s
+        $exact = ($s -match '^#?\d+(?:-\d+)?$') -or ($n -notmatch '[\*\?]' -and $hits.Count -eq 1 -and (([string]$hits[0].Path -ieq $n) -or ([string]$hits[0].Path).EndsWith('/' + $n, [StringComparison]::OrdinalIgnoreCase)))
+        foreach ($p in $hits) {
+            $o = $own[([string]$p.Path).ToLowerInvariant()]
+            if (-not $exact -and -not $take -and $o -and $o.name -ine $target) { $k = '#' + $o.id + ' ' + $o.name; if (-not $held.Contains($k)) { $held[$k] = 0 }; $held[$k]++; continue }
+            $sel[$p.Path] = $p
+        }
+    }
+    return [pscustomobject]@{ Items = @($sel.Values); Held = $held }
+}
+
 function Files-For-Commit($items) {
     $list = New-Object System.Collections.ArrayList
     foreach ($p in $items) {
@@ -912,6 +1051,7 @@ function Split-CmdLine([string]$line) {
 function New-CL([string]$name, [string]$desc) {
     Load-Db   # re-read: another window, the command line or an agent may have changed it
     if (-not $name) { $name = $desc }
+    if (([string]$name).StartsWith('-')) { Fail ("'" + $name + "' is not a changelist name (dvcl help lists the commands)") }
     if ($name -notmatch '^[A-Za-z0-9_\-]{1,40}$' -or $name -ieq 'default') {
         $new = Unique-Name $name
         Say ("Name '" + $name + "' -> '" + $new + "'") 'Yellow'
@@ -964,13 +1104,19 @@ function Submit-Items([string]$clName, $items, [string]$desc, $pending = $null) 
     $plan = Commit-Plan $items $pending
     $nb = @($plan.Batches).Count
     if ($nb -gt 1) { Say ([string]@($items).Count + ' paths: too many for one command line, submitted as ' + $nb + ' Diversion commits (part i/' + $nb + ').') 'Yellow' }
+    $script:LastCommitId = ''
     $i = 0
     foreach ($b in @($plan.Batches)) {
         $i++
         $m = $desc; if ($nb -gt 1) { $m = $desc + ' (part ' + $i + '/' + $nb + ')' }
         $m = Add-WsTrailer $m
         if ($plan.All) { $r = Invoke-Dv @('commit', '-a', '-m', $m) } else { $r = Invoke-Dv (@('commit') + $b.Files + @('-m', $m)) }
-        if ($r.Code -ne 0) {
+        if ($r.Code -ne 0 -and $i -gt 1 -and ($r.Lines -join ' ') -match 'No changes found') {
+            Say ('Part ' + $i + '/' + $nb + ': nothing left to commit (already in the earlier parts).') 'Yellow'
+            Write-Log ('submit part ' + $i + '/' + $nb + ' empty: not an error')
+        } elseif ($r.Code -eq 0) {
+            foreach ($l in $r.Lines) { if ($l -match 'New commit ID:\s*(dv\.commit\.\S+)') { $script:LastCommitId = $Matches[1] } }
+        } else {
             $done = $(if ($i -gt 1) { ' Parts 1-' + ($i - 1) + ' were submitted; the rest stays in the changelist.' } else { '' })
             Fail ("dv commit failed (exit " + $r.Code + "): " + ($r.Lines -join ' ') + $done)
         }
@@ -1867,6 +2013,8 @@ function Get-OfflinePending {
         Write-Baseline $known ''; $script:BaselineFresh = $true; $gone.Clear()
     }
     foreach ($k in $gone) { $out[$k] = 'Deleted' }
+    # a folder is never a pending entry: its files are (new folder = its new files, deleted = its deleted files)
+    foreach ($k in @($out.Keys)) { if (($now.ContainsKey($k) -and $now[$k] -eq 'D') -or ($base.ContainsKey($k) -and $base[$k] -eq 'D' -and -not $now.ContainsKey($k))) { [void]$out.Remove($k) } }
     $res = New-Object System.Collections.ArrayList
     foreach ($kind in @('New', 'Modified', 'Deleted')) {
         foreach ($k in (@($out.Keys | Where-Object { $out[$_] -eq $kind }) | Sort-Object)) {

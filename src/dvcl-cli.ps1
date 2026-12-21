@@ -38,7 +38,8 @@ Run inside a Diversion workspace (any subfolder).
   <cl> = changelist name or number (dvcl submit 12)
   dvcl new <cl> [description]   create a changelist
   dvcl desc <cl> <description>  set / change its description
-  dvcl add <cl> <spec...>       move files into <cl> (creates <cl> if missing)
+  dvcl add <cl> <spec...>       move files into <cl> (creates <cl> if missing). Through a folder or a
+                                wildcard only unassigned files are taken (--take: also other changelists')
   dvcl remove <spec...>         move files back to default
   dvcl delete <cl>              delete <cl> (its files go back to default)
   dvcl submit <cl> [-y]         commit ONLY <cl>'s files with its description, then close it
@@ -66,6 +67,7 @@ Run inside a Diversion workspace (any subfolder).
   dvcl unshelve-files <cl> [@list]  apply these shelved files of <cl>, newest shelf first
   dvcl delete-shelved <cl> [@list]  delete <cl>'s shelves holding these files (whole shelves)
   dvcl clean [cl]               remove entries that are no longer pending (all changelists or one)
+  dvcl fix-folders [cl] [--dry] turn folder entries (older dvcl) into their pending files
   dvcl recover                  restore changelist entries dropped by dvcl 0.2.x (from the log)
   dvcl history <file>           last 50 commits touching <file>
   dvcl lock <file...>           lock files (others cannot submit them)   dvcl unlock <file...>
@@ -77,6 +79,8 @@ Run inside a Diversion workspace (any subfolder).
 
   spec = #number or range from the listing (4, 5-9), a file, a folder, or a wildcard
          (Content/Maps/*). Paths may omit the top folder (MyGame/).
+         Changelists hold files only: a folder or a wildcard is turned into its pending files.
+  dvcl <command> --help         this help
 "@ | Write-Host
 }
 
@@ -267,9 +271,31 @@ function Run-SelfTest {
             T "branches: workspaces on each branch, this one marked" ($br.Count -eq 2 -and $br[0].Workspaces -eq 'Town @ PC2' -and $br[1].Workspaces -eq 'Town @ PC1 (this)') (($br | ForEach-Object { [string]$_.Name + '=' + [string]$_.Workspaces }) -join ' | ')
             T "branches: one row per branch (not one row for all)" ($gb.Count -eq 2 -and $gb[1] -eq 'job01' -and $br.Count -eq 2 -and $br[0].Name -eq 'main' -and $br[1].Name -eq 'job01') (($br | ForEach-Object { [string]$_.Name }) -join ' | ')
             T "submit-files: a file inside a new folder (pending as the folder) is submitted alone" (@($sw0).Count -eq 1 -and $sw0[0].Path -eq 'Game/Content/New/D.uasset' -and $sw0[0].Kind -eq 'New') (($sw0 | ForEach-Object { $_.Path }) -join ' ')
-            T "offline: modified, deleted, new file + new folder, known pending kept" ($k['Game/Content/A.uasset'] -eq 'Modified' -and $k['Game/Content/B.uasset'] -eq 'Deleted' -and $k['Game/Content/New/D.uasset'] -eq 'New' -and $k['Game/Content/New'] -eq 'New' -and $k['Game/Content/C.uasset'] -eq 'Modified' -and $off.Count -eq 5)
+            T "offline: modified, deleted, new file (its new folder is not an entry), known pending kept" ($k['Game/Content/A.uasset'] -eq 'Modified' -and $k['Game/Content/B.uasset'] -eq 'Deleted' -and $k['Game/Content/New/D.uasset'] -eq 'New' -and -not $k.ContainsKey('Game/Content/New') -and $k['Game/Content/C.uasset'] -eq 'Modified' -and $off.Count -eq 4) ((@($k.Keys) -join ','))
             T "offline: ignored files never pending" (-not $k.ContainsKey('Game/Saved/other.txt'))
             T "offline: indexes 1..n" ($off[0].Index -eq 1 -and $off[$off.Count - 1].Index -eq $off.Count)
+            # ---- changelists hold files only (folder entries of older dvcl, new folders from dv status)
+            MkF 'Game/Content/NF/a.uasset' 'a'; MkF 'Game/Content/NF/sub/b.uasset' 'b'; MkF 'Game/Content/NF/x.tmp' 'ignored'
+            $ex = Expand-NewFolders @([pscustomobject]@{ Index = 1; Kind = 'New'; Path = 'Game/Content/NF'; Old = $null }, [pscustomobject]@{ Index = 2; Kind = 'Modified'; Path = 'Game/Content/A.uasset'; Old = $null })
+            $exP = @($ex | ForEach-Object { $_.Path })
+            T "status: a new folder is listed as its files, ignored ones left out" ($ex.Count -eq 3 -and $exP -contains 'Game/Content/NF/a.uasset' -and $exP -contains 'Game/Content/NF/sub/b.uasset' -and $exP -contains 'Game/Content/A.uasset' -and $ex[2].Index -eq 3) ($exP -join ',')
+            [void](New-CL 'fold1' 'folder entry'); [void](New-CL 'other1' 'holds b'); Load-Db
+            [void](Find-CL 'fold1').files.Add('Game/Content/NF'); [void](Find-CL 'other1').files.Add('Game/Content/NF/sub/b.uasset'); Save-Db
+            $fe0 = Folder-Entries (Find-CL 'fold1') $ex
+            $fd = Fix-FolderEntries $ex '' $true; Load-Db; $fdKeep = @((Find-CL 'fold1').files)
+            $fr = Fix-FolderEntries $ex '' $false; Load-Db
+            $f1 = @((Find-CL 'fold1').files); $o1 = @((Find-CL 'other1').files)
+            T "folder entries: found, --dry changes nothing, then files only (another changelist's file stays there, said so)" ($fe0.Count -eq 1 -and $fdKeep.Count -eq 1 -and $fdKeep[0] -eq 'Game/Content/NF' -and $f1.Count -eq 1 -and $f1[0] -eq 'Game/Content/NF/a.uasset' -and $o1.Count -eq 1 -and $fr.Count -eq 1 -and $fr[0] -like '*1 folder entry -> 1 file*left where they are: 1 in #*other1*' -and (Folder-Entries (Find-CL 'fold1') $ex).Count -eq 0) (($fr -join ' | ') + ' :: ' + ($f1 -join ','))
+            $sa = Select-ForAdd $ex @('Content/NF') 'newcl' $false
+            $sb2 = Select-ForAdd $ex @('Content/NF') 'newcl' $true
+            $sc2 = Select-ForAdd $ex @('Game/Content/NF/sub/b.uasset') 'newcl' $false
+            T "add: through a folder only unassigned files, --take takes all, a file named exactly is moved" (@($sa.Items).Count -eq 0 -and $sa.Held.Count -eq 2 -and @($sb2.Items).Count -eq 2 -and @($sc2.Items).Count -eq 1) ('held ' + (@($sa.Held.Keys) -join ',') + ' take ' + @($sb2.Items).Count + ' exact ' + @($sc2.Items).Count)
+            $origDv = ${function:Invoke-Dv}; $ccKeep = $script:CommitChars; $script:CommitChars = 10; $script:DvCalls = 0
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q) $script:DvCalls++; if ($script:DvCalls -eq 1) { return [pscustomobject]@{ Code = 0; Lines = @('New commit ID: dv.commit.9') } }; return [pscustomobject]@{ Code = 1; Lines = @('No changes found') } }
+            $spOk = $true; try { Submit-Items 'fold1' @([pscustomobject]@{ Kind = 'New'; Path = 'Game/Content/NF/a.uasset' }, [pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/A.uasset' }) 'two parts' } catch { $spOk = [string]$_ } finally { Set-Item function:script:Invoke-Dv $origDv; $script:CommitChars = $ccKeep }
+            T "submit: a later part with nothing left is not an error, the new commit id is kept" ($spOk -eq $true -and $script:DvCalls -eq 2 -and $script:LastCommitId -eq 'dv.commit.9') ([string]$spOk + ' calls ' + $script:DvCalls + ' id ' + $script:LastCommitId)
+            $nh = ''; try { [void](New-CL '--help' '') } catch { $nh = [string]$_ }
+            T "new: a name starting with - is refused" ($nh -like '*not a changelist name*') $nh
             # baseline written by older ignore rules (no matcher tag, a now visible file missing)
             $bl = Dvcl-File 'baseline.tsv'; $bt = @([System.IO.File]::ReadAllLines($bl)); $bt[0] = (@($bt[0].Split("`t"))[0..2] -join "`t")
             $bt = @($bt | Where-Object { -not $_.StartsWith("art/keep/scripts/y.py`t") -and -not $_.StartsWith("art/more/sub/z.txt`t") }) + @("art/drop/x.txt`t1|1"); [System.IO.File]::WriteAllLines($bl, [string[]]$bt)
@@ -480,6 +506,8 @@ function Submit-Cli([string]$name, $argv, [bool]$yes) {
                 $c = Find-CL $name; if (-not $c) { Fail ("no changelist '" + $name + "'") }
                 $bp = ClBranch-Problem $c $st.Branch; if ($bp) { Fail ("not submitted: " + $bp) }
                 if (-not $c.desc) { Fail ("'" + $name + "' has no description: dvcl desc " + $name + " ""what you did""") }
+                $fe = Folder-Entries $c $st.Files
+                if ($fe.Count) { Fail ("not submitted: '" + $name + "' holds " + $fe.Count + " folder entr" + $(if ($fe.Count -eq 1) { 'y' } else { 'ies' }) + " (" + $fe[0] + $(if ($fe.Count -gt 1) { ', ...' } else { '' }) + "). A submit sends files only. Turn them into files first: dvcl fix-folders " + $name + " (see what it does: --dry; files other changelists hold stay there), then submit again.") }
                 $desc = $c.desc
             }
             $items = Get-CLItems $st.Files $name
@@ -492,6 +520,12 @@ function Submit-Cli([string]$name, $argv, [bool]$yes) {
             foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
             Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $yes
             Submit-Items $name $items $desc $st.Files
+            Record-AfterSubmit
+}
+
+# after a submit the workspace is at a new commit: the offline record is taken again there
+function Record-AfterSubmit {
+    try { Wait-Commit $script:LastCommitId; Refresh-Record } catch { Say ("WARNING: the offline record was not refreshed (" + $_.Exception.Message + "): dvcl record") 'Yellow' }
 }
 
 # Diversion exchanges files only with sync on: on for this command only, then back off
@@ -514,6 +548,7 @@ $yes = $false
 if ($argv -contains '-y') { $yes = $true; $argv = @($argv | Where-Object { $_ -ne '-y' }) }
 
 if ($cmd -in 'help', '-h', '--help', '/?') { Show-Help; exit 0 }
+if ($argv.Count -gt 0 -and [string]$argv[0] -in '--help', '-h', '/?') { Show-Help; exit 0 }
 if ($cmd -eq 'selftest') { Run-SelfTest; exit 0 }
 
 $root = Find-DvRoot (Get-Location).Path
@@ -564,11 +599,14 @@ try {
 
         { $_ -in 'add', 'move', 'mv' } {
             $name = $argv[0]; Check-Name $name
-            $specs = Expand-Specs @($argv | Select-Object -Skip 1); if ($specs.Count -eq 0) { Fail "nothing to add: give #numbers, files, folders or wildcards" }
+            $take = $argv -contains '--take'
+            $specs = Expand-Specs @($argv | Select-Object -Skip 1 | Where-Object { $_ -ne '--take' }); if ($specs.Count -eq 0) { Fail "nothing to add: give #numbers, files, folders or wildcards" }
             $st = Current-Pending
-            $sel = Select-Pending $st.Files $specs
-            foreach ($p in $sel) { Say ("   -> " + $name + " : " + $p.Path) }
-            Move-ToCL $name $sel
+            if (Find-CL $name) { foreach ($l in (Fix-FolderEntries $st.Files $name)) { Say ('Folder entries turned into files: ' + $l) 'Yellow' } }
+            $fa = Select-ForAdd $st.Files $specs $name $take
+            foreach ($p in $fa.Items) { Say ("   -> " + $name + " : " + $p.Path) }
+            foreach ($k in $fa.Held.Keys) { Say ("   " + $fa.Held[$k] + " file(s) left in " + $k + " (name them one by one, or --take, to move them)") 'Yellow' }
+            if (@($fa.Items).Count) { Move-ToCL $name $fa.Items } else { Say "Nothing moved." 'Yellow' }
         }
 
         { $_ -in 'remove', 'rm' } {
@@ -649,6 +687,7 @@ try {
                     foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
                     Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $script:SfYes
                     Submit-Items '' $items $script:SfDesc $st.Files
+                    Record-AfterSubmit
                 }
             } finally { try { Write-PendingFile (Current-Pending).Files } catch {} }
         }
@@ -810,8 +849,19 @@ try {
 
         'clean' {
             $st = Get-Pending $false
-            if ($st.Paused -or (Test-OfflineFlag)) { [void](Clean-Stale (Get-OfflinePending) ([string]$argv[0]) $false) }
-            else { [void](Clean-Stale (Get-Pending $true).Files ([string]$argv[0]) $false) }
+            if ($st.Paused -or (Test-OfflineFlag)) { $cf = Get-OfflinePending } else { $cf = (Get-Pending $true).Files }
+            # folder entries first: else they look not pending and would be removed with their files' place
+            foreach ($l in (Fix-FolderEntries $cf ([string]$argv[0]))) { Say ('Folder entries turned into files: ' + $l) 'Yellow' }
+            [void](Clean-Stale $cf ([string]$argv[0]) $false)
+        }
+
+        'fix-folders' {
+            $dry = $argv -contains '--dry'
+            $only = [string](@($argv | Where-Object { $_ -ne '--dry' }) | Select-Object -First 1)
+            if ($only -and -not (Find-CL $only)) { Fail ("no changelist '" + $only + "'") }
+            $fl = Fix-FolderEntries (Current-Pending).Files $only $dry
+            if ($fl.Count -eq 0) { Say "No folder entries: every changelist holds files only." 'Green' }
+            foreach ($l in $fl) { Say ($(if ($dry) { 'Would change ' } else { 'Changed ' }) + $l) $(if ($dry) { 'Cyan' } else { 'Green' }) }
         }
 
         'recover' {

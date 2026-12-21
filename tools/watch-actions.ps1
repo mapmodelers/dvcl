@@ -9,6 +9,10 @@
 #   probe         read-only Diversion command help (dv log / branch / merge / show), to tests\probe-dv.log
 #   timings       where the time goes: dv call durations from the workspace's dvcl log, to tests\timings.log
 #   release       'full', then commit + tag (VERSION) + push, only if all pass and no private word is staged
+#   selftest      selftest only (the dvcl window is left as it is)
+#   fix-folders-dry  what 'dvcl fix-folders' would change in the workspace (read only), to tests\fix-folders.log
+#   push-branch   selftest, then commit to the branch named in _run\branch.txt (message _run\commit-message.txt)
+#                 and push that branch, only if no private word is staged; never main, no tag
 
 function Local-Setting([string]$name) { $f = Join-Path $RunDir $name; if (Test-Path -LiteralPath $f) { return ([string](Get-Content -LiteralPath $f -TotalCount 1)).Trim() }; return '' }
 function Step([string]$name, [scriptblock]$sb) {
@@ -131,6 +135,30 @@ function Do-Publish {
         return ('released v' + $ver + ' ' + (git rev-parse --short HEAD))
     } finally { Pop-Location }
 }
+function Do-FixFoldersDry {
+    $ws = Need-Workspace
+    Push-Location $ws
+    try { $o = @(cmd /c "`"$RepoDir\dvcl.cmd`" fix-folders --dry" 2>&1 | ForEach-Object { [string]$_ }) } finally { Pop-Location }
+    [System.IO.File]::WriteAllLines((Join-Path $RepoDir 'tests\fix-folders.log'), [string[]]$o)
+    if ($LASTEXITCODE) { throw ('exit ' + $LASTEXITCODE + ': ' + ((@($o) | Select-Object -Last 3) -join ' | ')) }
+    return ([string]@($o | Where-Object { $_ -like 'Would change*' }).Count + ' changelist(s) with folder entries, see tests\fix-folders.log')
+}
+function Do-PushBranch {
+    $words = Local-Setting 'private-words.txt'; if (-not $words) { throw 'no _run\private-words.txt: refused' }
+    $br = Local-Setting 'branch.txt'; if ($br -notmatch '^[a-z0-9][a-z0-9._-]{1,40}$' -or $br -eq 'main') { throw 'no branch in _run\branch.txt (never main)' }
+    $msg = Local-Setting 'commit-message.txt'; if (-not $msg) { throw 'no _run\commit-message.txt' }
+    Push-Location $RepoDir
+    try {
+        git checkout -q -B $br 2>&1 | Out-Null; if ($LASTEXITCODE) { throw ('checkout ' + $br + ' failed') }
+        git add -A 2>&1 | Out-Null
+        $h = @(git diff --cached -U0 | Select-String -Pattern ('^\+.*(' + $words + ')'))
+        if ($h.Count) { git reset -q 2>&1 | Out-Null; throw ([string]$h.Count + ' staged line(s) hold a private word: not committed') }
+        if (git diff --cached --name-only) { git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' } }
+        git push -q -u origin $br 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'push failed' }
+        Remove-Item -LiteralPath (Join-Path $RunDir 'commit-message.txt') -Force -ErrorAction SilentlyContinue
+        return ('pushed ' + $br + ' ' + (git rev-parse --short HEAD))
+    } finally { Pop-Location }
+}
 function Run-Full {
     $ok = (Step 'selftest' { Do-Selftest }); if ($ok) { $ok = (Step 'args' { Do-Args }) }; if ($ok) { $ok = (Step 'check-dv' { Do-CheckDv }) }
     if ($ok) { [void](Step 'close-window' { Stop-Window }); $ok = (Step 'selection' { Do-Selection }) }; if ($ok) { $ok = (Step 'run-all' { Do-RunAll }) }
@@ -148,5 +176,8 @@ $actions = @{
     'probe'        = { [void](Step 'probe' { Do-Probe }) }
     'timings'      = { [void](Step 'timings' { Do-Timings }) }
     'bench'        = { [void](Step 'bench' { $ws = Need-Workspace; $o = Join-Path $RepoDir 'tests\bench.log'; & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoDir 'tools\bench.ps1') $ws $o 2>&1 | Out-Null; if (-not (Test-Path -LiteralPath $o)) { throw 'bench wrote nothing' }; (Get-Content -LiteralPath $o | Select-Object -First 3) -join ' ; ' }) }
+    'selftest'     = { [void](Step 'selftest' { Do-Selftest }) }
+    'fix-folders-dry' = { [void](Step 'fix-folders-dry' { Do-FixFoldersDry }) }
+    'push-branch'  = { if (Step 'selftest' { Do-Selftest }) { [void](Step 'push-branch' { Do-PushBranch }) } }
     'release'      = { if (Run-Full) { [void](Step 'publish' { Do-Publish }) }; [void](Step 'restart' { Do-Restart }) }
 }
