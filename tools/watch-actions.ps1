@@ -120,34 +120,45 @@ function Do-Timings {
 }
 function Do-Publish {
     $words = Local-Setting 'private-words.txt'; if (-not $words) { throw 'no _run\private-words.txt: release refused' }
-    $msg = Local-Setting 'release-message.txt'; if (-not $msg) { throw 'no _run\release-message.txt: release refused' }
     $ver = ([string](Get-Content -LiteralPath "$RepoDir\VERSION" -TotalCount 1)).Trim()
+    $tag = 'v' + $ver
     Push-Location $RepoDir
     try {
         Remove-Item -LiteralPath VERSION.new, VERSION.tmp -Force -ErrorAction SilentlyContinue
-        if (git tag -l ('v' + $ver)) { throw ('tag v' + $ver + ' exists already: bump VERSION') }
-        # work pushed to a branch (push-branch): main moves to it, fast-forward only, and the release is made on main
-        $cur = ([string](git rev-parse --abbrev-ref HEAD)).Trim()
-        if ($cur -ne 'main') {
-            # main moves to this commit (only if that is a fast-forward), then main is checked out: same
-            # commit, so changes not committed yet stay in the folder and go into the release commit
-            git merge-base --is-ancestor main HEAD 2>&1 | Out-Null
-            if ($LASTEXITCODE) { throw ('main cannot fast-forward to ' + $cur + ': not released') }
-            git branch -f main HEAD 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'moving main failed' }
-            git checkout -q main 2>&1 | Out-Null; if ($LASTEXITCODE) { throw ('checkout main failed (on ' + $cur + ')') }
+        $tagAt = (@(git rev-list -n 1 $tag 2>$null) -join '').Trim()
+        if ($tagAt) {
+            # a release that stopped at the push (network): main and the tag are ready, only the push is left
+            $cur = ([string](git rev-parse --abbrev-ref HEAD)).Trim()
+            if ($cur -ne 'main' -or $tagAt -ne ([string](git rev-parse HEAD)).Trim()) { throw ('tag ' + $tag + ' exists already: bump VERSION') }
+        } else {
+            $msg = Local-Setting 'release-message.txt'; if (-not $msg) { throw 'no _run\release-message.txt: release refused' }
+            # work pushed to a branch (push-branch): main moves to it, fast-forward only, and the release is made on main
+            $cur = ([string](git rev-parse --abbrev-ref HEAD)).Trim()
+            if ($cur -ne 'main') {
+                # main moves to this commit (only if that is a fast-forward), then main is checked out: same
+                # commit, so changes not committed yet stay in the folder and go into the release commit
+                git merge-base --is-ancestor main HEAD 2>&1 | Out-Null
+                if ($LASTEXITCODE) { throw ('main cannot fast-forward to ' + $cur + ': not released') }
+                git branch -f main HEAD 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'moving main failed' }
+                git checkout -q main 2>&1 | Out-Null; if ($LASTEXITCODE) { throw ('checkout main failed (on ' + $cur + ')') }
+            }
+            git add -A 2>&1 | Out-Null
+            $h = @(git diff --cached -U0 | Select-String -Pattern ('^\+.*(' + $words + ')'))
+            if ($h.Count) { git reset -q 2>&1 | Out-Null; throw ([string]$h.Count + ' staged line(s) hold a private word: not committed') }
+            # everything main gets since the last release, committed on a branch included
+            $prevTag = (@(git describe --tags --abbrev=0 2>$null) -join '').Trim()
+            if ($prevTag) { $h2 = @(git diff $prevTag -U0 | Select-String -Pattern ('^\+.*(' + $words + ')')); if ($h2.Count) { throw ([string]$h2.Count + ' line(s) since ' + $prevTag + ' hold a private word: not released') } }
+            if (git diff --cached --name-only) { git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' } }
+            elseif ($prevTag -and -not (git diff $prevTag --name-only)) { throw 'nothing new since the last release' }
+            git tag $tag; if ($LASTEXITCODE) { throw ('tag ' + $tag + ' failed') }
         }
-        git add -A 2>&1 | Out-Null
-        $h = @(git diff --cached -U0 | Select-String -Pattern ('^\+.*(' + $words + ')'))
-        if ($h.Count) { git reset -q 2>&1 | Out-Null; throw ([string]$h.Count + ' staged line(s) hold a private word: not committed') }
-        # everything main gets since the last release, committed on a branch included
-        $prevTag = ([string](git describe --tags --abbrev=0 2>$null)).Trim()
-        if ($prevTag) { $h2 = @(git diff $prevTag -U0 | Select-String -Pattern ('^\+.*(' + $words + ')')); if ($h2.Count) { throw ([string]$h2.Count + ' line(s) since ' + $prevTag + ' hold a private word: not released') } }
-        if (git diff --cached --name-only) { git commit -q -m $msg; if ($LASTEXITCODE) { throw 'commit failed' } }
-        elseif ($prevTag -and -not (git diff $prevTag --name-only)) { throw 'nothing new since the last release' }
-        git tag ('v' + $ver); git push origin main --tags 2>&1 | Out-Null
-        if ($LASTEXITCODE) { git push origin main --tags 2>&1 | Out-Null; if ($LASTEXITCODE) { throw 'push failed' } }
+        $po = @(git push origin main --tags 2>&1 | ForEach-Object { [string]$_ })
+        if ($LASTEXITCODE) {
+            Start-Sleep 10; $po = @(git push origin main --tags 2>&1 | ForEach-Object { [string]$_ })
+            if ($LASTEXITCODE) { throw ('push failed, ' + $tag + ' is ready here (publish again later: it only pushes): ' + ((@($po) | Select-Object -Last 2) -join ' | ')) }
+        }
         Remove-Item -LiteralPath (Join-Path $RunDir 'release-message.txt') -Force -ErrorAction SilentlyContinue
-        return ('released v' + $ver + ' ' + (git rev-parse --short HEAD))
+        return ('released ' + $tag + ' ' + (git rev-parse --short HEAD))
     } finally { Pop-Location }
 }
 function Do-FixFoldersDry {
