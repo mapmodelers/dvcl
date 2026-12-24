@@ -93,7 +93,7 @@ function Quote-Arg([string]$a) {
 }
 # Runs a program while the window keeps working ($script:PumpUi: repaint, scroll, browse) instead of
 # freezing until it ends. Output: stdout then stderr lines. Returns @{ Lines; Code }.
-function Invoke-Pumped([string]$exe, [string[]]$a, [string]$cwd) {
+function Invoke-Pumped([string]$exe, [string[]]$a, [string]$cwd, [int]$timeoutSec = 0) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe; $psi.Arguments = (@($a | ForEach-Object { Quote-Arg ([string]$_) }) -join ' ')
     $psi.WorkingDirectory = $cwd; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -101,20 +101,22 @@ function Invoke-Pumped([string]$exe, [string[]]$a, [string]$cwd) {
     try { $psi.StandardOutputEncoding = [Console]::OutputEncoding; $psi.StandardErrorEncoding = [Console]::OutputEncoding } catch {}
     $p = [System.Diagnostics.Process]::Start($psi)
     $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-    $beat = [Diagnostics.Stopwatch]::StartNew()
+    $beat = [Diagnostics.Stopwatch]::StartNew(); $tw = [Diagnostics.Stopwatch]::StartNew(); $late = $false
     while (-not $p.WaitForExit(25)) {
         if ($script:PumpUi) { & $script:PumpUi }
         # a long online action keeps its online mark fresh: other dvcl do not pause sync under it
         if ($beat.ElapsedMilliseconds -gt 60000) { $beat.Restart(); Touch-OnlineMark }
+        if ($timeoutSec -gt 0 -and $tw.Elapsed.TotalSeconds -gt $timeoutSec) { $late = $true; try { $p.Kill() } catch {}; break }
     }
-    $p.WaitForExit()
+    if ($late) { [void]$p.WaitForExit(5000) } else { $p.WaitForExit() }
     $lines = New-Object System.Collections.ArrayList
     foreach ($t in @($o.Result, $e.Result)) {
         if (-not $t) { continue }
         $ls = $t -split "`r?`n"; if ($ls.Count -and $ls[-1] -eq '') { $ls = @($ls | Select-Object -SkipLast 1) }
         foreach ($l in $ls) { [void]$lines.Add([string]$l) }
     }
-    $code = $p.ExitCode; $p.Dispose()
+    $code = $(if ($late) { 124 } else { $p.ExitCode }); $p.Dispose()
+    if ($late) { [void]$lines.Add('dv did not answer within ' + $timeoutSec + ' s: stopped') }
     return [pscustomobject]@{ Lines = @($lines); Code = $code }
 }
 # dv's own .exe (pumped runs need it; a dv.cmd / script falls back to the normal call)
@@ -127,7 +129,7 @@ function Dv-Exe {
     return $script:DvExe
 }
 
-function Invoke-Dv([string[]]$a, [bool]$quiet = $false, [bool]$brief = $false) {
+function Invoke-Dv([string[]]$a, [bool]$quiet = $false, [bool]$brief = $false, [int]$timeoutSec = 0) {
     if (-not $script:Root) { Fail "no Diversion repo selected" }
     Write-Log ("RUN dv " + ($a -join ' '))
     $t0 = [Diagnostics.Stopwatch]::StartNew()
@@ -135,7 +137,8 @@ function Invoke-Dv([string[]]$a, [bool]$quiet = $false, [bool]$brief = $false) {
     $ErrorActionPreference = 'Continue'
     Push-Location -LiteralPath $script:Root
     try {
-        if ($script:PumpUi -and (Dv-Exe)) { $pr = Invoke-Pumped (Dv-Exe) $a $script:Root; $out = @($pr.Lines); $code = $pr.Code }
+        # a time limit (status polls): the dv process this started is stopped when it does not answer
+        if (($script:PumpUi -or $timeoutSec -gt 0) -and (Dv-Exe)) { $pr = Invoke-Pumped (Dv-Exe) $a $script:Root $timeoutSec; $out = @($pr.Lines); $code = $pr.Code }
         else {
             $out  = @(& dv @a 2>&1 | ForEach-Object { "$_" })
             $code = $LASTEXITCODE
@@ -246,7 +249,11 @@ function Status-Args([bool]$wait) { if ($wait) { return @('status', '--no-limit'
 
 function Get-Pending([bool]$wait = $true) {
     if ($wait -and $script:OnSay) { Say "Waiting for Diversion to finish syncing..." 'Gray' }
-    return (Read-Status (Invoke-Dv (Status-Args $wait) $true))
+    # At: when the list was asked for (a file saved after it is not known clean, see Write-Baseline)
+    $t0 = [DateTime]::UtcNow
+    $st = Read-Status (Invoke-Dv (Status-Args $wait) $true)
+    $st | Add-Member -NotePropertyName At -NotePropertyValue $t0 -Force
+    return $st
 }
 
 function Read-Status($r) {
@@ -259,54 +266,105 @@ function Read-Status($r) {
         if ($l -notmatch '^\s' -and $l -match 'paus') { $paused = $true }
         if ($l -match 'Working in workspace (.+?)\s*\(dv\.ws\.') { Save-WsName $Matches[1].Trim() }
     }
-    return [pscustomobject]@{ Files = (Expand-NewFolders (Parse-Status $r.Lines)); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy }
+    return [pscustomobject]@{ Files = (Expand-DeletedFolders (Expand-NewFolders (Parse-Status $r.Lines))); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy }
 }
 
 # Diversion lists a new folder as one entry. dvcl works with files only: a changelist never holds a
 # folder and a submit never commits a whole folder (it would take files other changelists hold).
-# A new folder becomes the files under it that the ignore rules keep (.gitignore / .dvignore at any depth).
+# A new folder becomes the files under it, ignore rules applied as in the offline scan. Fast: a folder
+# with a file of the list below it came with its files already (dv status --no-limit lists them), a
+# folder inside another one walked is walked with it, and the walk is one scan of the workspace.
 function Expand-NewFolders($files) {
     $files = @($files)
     $dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($p in $files) { if ((Kind-Letter $p.Kind) -eq 'A' -and [System.IO.Directory]::Exists((Full-Path $p.Path))) { [void]$dirs.Add($p.Path) } }
+    foreach ($p in $files) { if ((Kind-Letter $p.Kind) -eq 'A' -and [System.IO.Directory]::Exists((Full-Path $p.Path))) { [void]$dirs.Add([string]$p.Path) } }
+    $script:ExpandWalked = 0
     if ($dirs.Count -eq 0) { return ,$files }
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    # folders with a listed file below them
+    $under = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($p in $files) { if (-not $dirs.Contains($p.Path)) { [void]$seen.Add($p.Path) } }
+    foreach ($p in $files) {
+        $pp = [string]$p.Path
+        if ($dirs.Contains($pp)) { continue }
+        [void]$seen.Add($pp)
+        $a = $pp; $i = $a.LastIndexOf('/')
+        while ($i -gt 0) { $a = $a.Substring(0, $i); if (-not $under.Add($a)) { break }; $i = $a.LastIndexOf('/') }
+    }
+    # to walk: not listed with its files, not inside a folder walked (parents first)
+    $walk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in @($dirs | Sort-Object { $_.Length })) {
+        if ($under.Contains($d)) { continue }
+        $a = $d; $in = $false; $i = $a.LastIndexOf('/')
+        while ($i -gt 0) { $a = $a.Substring(0, $i); if ($walk.Contains($a)) { $in = $true; break }; $i = $a.LastIndexOf('/') }
+        if (-not $in) { [void]$walk.Add($d) }
+    }
+    $found = @{}
+    if ($walk.Count) {
+        $scan = Scan-Workspace
+        foreach ($k in $scan.Keys) {
+            if ($scan[$k] -eq 'D') { continue }
+            $a = [string]$k; $i = $a.LastIndexOf('/')
+            while ($i -gt 0) {
+                $a = $a.Substring(0, $i)
+                if ($walk.Contains($a)) { $fk = $a.ToLowerInvariant(); if (-not $found.ContainsKey($fk)) { $found[$fk] = New-Object System.Collections.Generic.List[string] }; $found[$fk].Add([string]$k); break }
+                $i = $a.LastIndexOf('/')
+            }
+        }
+    }
     $res = New-Object System.Collections.ArrayList
     $n = 0
     foreach ($p in $files) {
-        if (-not $dirs.Contains($p.Path)) { [void]$res.Add($p); continue }
-        foreach ($f in (Files-UnderFolder $p.Path)) { if ($seen.Add($f)) { [void]$res.Add([pscustomobject]@{ Index = 0; Kind = 'New'; Path = $f; Old = $null }); $n++ } }
+        if (-not $dirs.Contains([string]$p.Path)) { [void]$res.Add($p); continue }
+        # listed with its files, inside a folder walked, empty or all ignored: the folder entry goes
+        $fk = ([string]$p.Path).ToLowerInvariant()
+        if (-not $found.ContainsKey($fk)) { continue }
+        foreach ($f in ($found[$fk] | Sort-Object)) { if ($seen.Add($f)) { [void]$res.Add([pscustomobject]@{ Index = 0; Kind = 'New'; Path = $f; Old = $null }); $n++ } }
     }
     for ($i = 0; $i -lt $res.Count; $i++) { $res[$i].Index = $i + 1 }
-    Write-Log ('status: ' + $dirs.Count + ' new folder(s) listed as their ' + $n + ' file(s)')
+    $script:ExpandWalked = $walk.Count
+    Write-Log ('status: ' + $dirs.Count + ' new folder(s), ' + $walk.Count + ' walked, ' + $n + ' file(s) added')
     Write-Timing 'new folders to files' $sw.Elapsed.TotalMilliseconds
     return ,$res.ToArray()
 }
 
-# Files under a folder of the workspace (relative paths), without the ones the ignore rules hide
-function Files-UnderFolder([string]$dirRel) {
-    $out = New-Object System.Collections.Generic.List[string]
-    $rules = New-Object System.Collections.ArrayList
-    foreach ($r in (Read-Ignore)) { [void]$rules.Add($r) }
-    # ignore files of the folders above it
-    $parts = $dirRel.Split('/'); $cur = ''
-    for ($k = 0; $k -lt $parts.Count - 1; $k++) { if ($cur) { $cur += '/' + $parts[$k] } else { $cur = $parts[$k] }; foreach ($r in (Read-IgnoreFiles $cur)) { [void]$rules.Add($r) } }
-    $stack = New-Object System.Collections.Generic.Stack[object]
-    $stack.Push(@($dirRel, $rules.ToArray()))
-    while ($stack.Count) {
-        $it = $stack.Pop(); $d = [string]$it[0]; $rl = New-Object System.Collections.ArrayList
-        foreach ($r in $it[1]) { [void]$rl.Add($r) }
-        foreach ($r in (Read-IgnoreFiles $d)) { [void]$rl.Add($r) }
-        $ra = $rl.ToArray()
-        $full = Full-Path $d
-        try {
-            foreach ($f in [System.IO.Directory]::GetFiles($full)) { $nm = [System.IO.Path]::GetFileName($f); $rel = $d + '/' + $nm; if (-not (Test-Ignored $rel $nm $false $ra)) { $out.Add($rel) } }
-            foreach ($s in [System.IO.Directory]::GetDirectories($full)) { $nm = [System.IO.Path]::GetFileName($s); $rel = $d + '/' + $nm; if (-not (Test-Ignored $rel $nm $true $ra) -or (Test-CouldBringBack $rel $ra)) { $stack.Push(@($rel, $ra)) } }
-        } catch { Write-Log ('folder not read: ' + $d + ' (' + $_.Exception.Message + ')') }
+# Diversion lists a deleted folder as one entry: committed as is, it takes every deleted file under it,
+# also ones left out on purpose. It becomes the deleted files under it that the offline record knows
+# (nothing known under it: kept as Diversion lists it).
+function Expand-DeletedFolders($files) {
+    $files = @($files)
+    $del = @($files | Where-Object { (Kind-Letter $_.Kind) -eq 'D' })
+    if ($del.Count -eq 0) { return ,$files }
+    $base = $null; try { $base = Read-Baseline } catch { $base = $null }
+    if ($null -eq $base) { return ,$files }
+    $fold = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $del) { $pp = [string]$p.Path; if ($base.ContainsKey($pp) -and $base[$pp] -eq 'D' -and -not (Test-OnDisk $pp)) { [void]$fold.Add($pp) } }
+    if ($fold.Count -eq 0) { return ,$files }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $kids = @{}
+    foreach ($k in $base.Keys) {
+        if ($base[$k] -eq 'D') { continue }
+        $a = [string]$k; $i = $a.LastIndexOf('/')
+        while ($i -gt 0) {
+            $a = $a.Substring(0, $i)
+            if ($fold.Contains($a)) { if (-not (Test-OnDisk $k)) { $fk = $a.ToLowerInvariant(); if (-not $kids.ContainsKey($fk)) { $kids[$fk] = New-Object System.Collections.Generic.List[string] }; $kids[$fk].Add([string]$k) }; break }
+            $i = $a.LastIndexOf('/')
+        }
     }
-    return ,$out.ToArray()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $files) { if (-not $fold.Contains([string]$p.Path)) { [void]$seen.Add([string]$p.Path) } }
+    $res = New-Object System.Collections.ArrayList
+    $n = 0
+    foreach ($p in $files) {
+        if (-not $fold.Contains([string]$p.Path)) { [void]$res.Add($p); continue }
+        $fk = ([string]$p.Path).ToLowerInvariant()
+        if (-not $kids.ContainsKey($fk)) { [void]$res.Add($p); continue }
+        foreach ($f in ($kids[$fk] | Sort-Object)) { if ($seen.Add($f)) { [void]$res.Add([pscustomobject]@{ Index = 0; Kind = 'Deleted'; Path = $f; Old = $null }); $n++ } }
+    }
+    for ($i = 0; $i -lt $res.Count; $i++) { $res[$i].Index = $i + 1 }
+    Write-Log ('status: ' + $fold.Count + ' deleted folder(s) listed as their ' + $n + ' deleted file(s)')
+    Write-Timing 'deleted folders to files' $sw.Elapsed.TotalMilliseconds
+    return ,$res.ToArray()
 }
 
 # This workspace's name as Diversion shows it ("name @ computer"), kept in .dvcl\workspace-name.txt.
@@ -397,7 +455,7 @@ function Set-Sync([bool]$on) {
             Say "Sync was already paused: dvcl is in offline mode." 'Yellow'
             return
         }
-        Write-Baseline $st.Files $st.Commit
+        Write-Baseline $st.Files $st.Commit $true $st.At
         Save-LastHead $st.Branch $st.Commit
     }
     $sub = 'pause'; if ($on) { $sub = 'resume' }
@@ -423,7 +481,11 @@ function Sleep-Pumped([int]$ms) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $ms) { & $script:PumpUi; Start-Sleep -Milliseconds 40 }
 }
-function Download-Line { $r = Invoke-Dv (Status-Args $false) $true $true; return [string]$r.Download }
+function Download-Line {
+    $r = Invoke-Dv (Status-Args $false) $true $true 120
+    if ($r.Code -ne 0) { Write-Log ('download check: dv status did not answer (' + $r.Code + ')'); return '' }
+    return [string]$r.Download
+}
 # Waits (up to $maxMin) until Diversion downloads nothing. $true = nothing (left) to download.
 function Wait-Download([int]$maxMin = $script:DownloadWaitMin) {
     $sw = [Diagnostics.Stopwatch]::StartNew(); $last = -1
@@ -536,7 +598,7 @@ function Record-Note([string]$wsCommit) {
 function Refresh-Record {
     $st = Get-Pending $true
     if ($st.Paused) { Fail "sync is still paused: the record was not refreshed" }
-    Write-Baseline $st.Files $st.Commit $true
+    Write-Baseline $st.Files $st.Commit $true $st.At
     if ($st.Branch) { Save-LastHead $st.Branch $st.Commit }
     Write-Log ('record refreshed at ' + $st.Commit + ', ' + @($st.Files).Count + ' pending from Diversion')
     # the pause that usually follows reuses this list (else a second wait, which can still show the commit before)
@@ -771,6 +833,71 @@ function Parse-Workspaces([string[]]$lines) {
     }
     $res.ToArray()   # streamed
 }
+# The workspace's branch naming rule, if it has one: .dvcl\branch-rule.txt, first line = a regular expression
+# a new branch name should match, following lines = what to say when it does not (the team's convention).
+function Branch-Rule {
+    $f = Dvcl-File 'branch-rule.txt'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $l = @([System.IO.File]::ReadAllLines($f) | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') })
+    if ($l.Count -eq 0) { return $null }
+    try { $rx = New-Object System.Text.RegularExpressions.Regex($l[0].Trim()) } catch { Write-Log ('branch rule not a regex: ' + $l[0]); return $null }
+    return [pscustomobject]@{ Regex = $rx; Text = ((@($l | Select-Object -Skip 1)) -join ' ').Trim() }
+}
+# '' = fine, else why the name does not follow the workspace's rule
+function Branch-NameProblem([string]$name) {
+    $r = Branch-Rule
+    if (-not $r -or $r.Regex.IsMatch($name)) { return '' }
+    return ("'" + $name + "' does not follow this workspace's branch names (" + $r.Regex.ToString() + ")" + $(if ($r.Text) { ': ' + $r.Text } else { '' }))
+}
+# A branch named after another one plus "-..." (job001-try002 from job001) merges back into it by default.
+# $names: the branches. Returns the longest such parent, '' = none.
+function Branch-Parent([string]$name, [string[]]$names) {
+    $best = ''
+    foreach ($n in @($names)) { if ($n -and $n -ine $name -and $name.StartsWith($n + '-', [StringComparison]::OrdinalIgnoreCase) -and $n.Length -gt $best.Length) { $best = $n } }
+    return $best
+}
+
+# Merged into the current branch: its head was merged in (a "Merge branch <name>" commit whose merge parent is
+# that head), or its head is in this branch's history (nothing of its own). A name alone is not enough.
+function Branch-Merged([string]$name, [string]$head) {
+    $cs = @(Parse-Log (Invoke-Dv @('log', '-n', '1000') $true).Lines)
+    if ($head -and @($cs | Where-Object { $_.Id -ieq $head }).Count) { return $true }
+    $rx = '^\s*Merge branch ' + [regex]::Escape($name) + '(\s|$)'
+    foreach ($c in @($cs | Where-Object { ([string]$_.Desc) -match $rx } | Select-Object -First 5)) {
+        $s = Invoke-Dv @('show', $c.Id, '--color', 'never') $true
+        foreach ($l in $s.Lines) { if ($l -match '^\s*Merge:\s+(\S+)' -and $Matches[1] -ieq $head) { return $true } }
+    }
+    return $false
+}
+# '' = the branch can be deleted; else why not. $force: also when it is not merged.
+function Get-BranchDeleteProblem([string]$name, [bool]$force) {
+    if (-not $name) { return 'usage: dvcl branch delete <name> [--force]' }
+    Load-Db
+    $cur = Current-Branch
+    if ($name -ieq $cur) { return ("the workspace is on '" + $name + "': switch to another branch first") }
+    $row = @(@(Branch-Rows) | Where-Object { $_.Name -ieq $name })
+    if ($row.Count -eq 0) { return ("no branch '" + $name + "'") }
+    if ($row[0].Workspaces) { return ("workspaces are on it (" + $row[0].Workspaces + "): switch them to another branch first") }
+    $cls = @($script:CLs | Where-Object { ([string]$_.branch) -ieq $name } | ForEach-Object { '#' + $_.id + ' ' + $_.name })
+    if ($cls.Count) { return ("dvcl changelists were made on it (" + ($cls -join ', ') + "): move their files to a changelist of this branch, or delete them, first") }
+    if (-not $force -and -not (Branch-Merged $name ([string]$row[0].Head))) { return ("'" + $name + "' is not merged into '" + $cur + "' (its last commit " + $row[0].Head + "): deleting it can lose its commits. Merge it first, or --force") }
+    return ''
+}
+function Remove-Branch([string]$name) {
+    $r = Invoke-Dv @('branch', '-d', $name, '-f')
+    if ($r.Code -ne 0) { Fail ("dv branch -d failed: " + ($r.Lines -join ' ')) }
+    Say ("Branch '" + $name + "' deleted.") 'Green'
+}
+# Locks on the files of a submit: '' = none, else one line (dv lock lists the repository's locks)
+function Lock-Note($items) {
+    try { $lk = @(Parse-Locks (Get-Locks)) } catch { return '' }
+    if ($lk.Count -eq 0) { return '' }
+    $m = @{}; foreach ($l in $lk) { $m[([string]$l.Path).ToLowerInvariant()] = $l }
+    $hit = @(@($items) | Where-Object { $m.ContainsKey(([string]$_.Path).ToLowerInvariant()) } | ForEach-Object { $m[([string]$_.Path).ToLowerInvariant()] })
+    if ($hit.Count -eq 0) { return '' }
+    return ('Locked: ' + $hit.Count + ' file(s) of this submit (' + $hit[0].Path + $(if ($hit[0].Who) { ' by ' + $hit[0].Who } else { '' }) + $(if ($hit.Count -gt 1) { ', ...' } else { '' }) + ').')
+}
+
 function Branch-Rows {
     $rows = New-Object System.Collections.ArrayList
     $bl = (Invoke-Dv @('branch') $true).Lines
@@ -1200,7 +1327,10 @@ function Move-ToCL([string]$name, $items) {
 $script:CheckOutOfDate = $true
 function Find-OutOfDate($items) {
     $st = Get-Pending $false
-    return (Get-Clashes $items @(Incoming-Detail $st.Commit) | ForEach-Object { $_.Theirs })
+    # Get-Clashes hands its array over as one object: piped straight on, an empty one counted as one file
+    # with no name and refused every submit (0.40.0, 0.41.0). Kept in a variable first, empty stays empty.
+    $clashes = Get-Clashes $items @(Incoming-Detail $st.Commit)
+    return @($clashes | ForEach-Object { $_.Theirs })
 }
 # "4.74 GB in 671 file(s); 13 over 50 MB (largest X, 50.3 MB)": what a submit adds to the history
 function Format-Bytes([double]$b) {
@@ -1630,10 +1760,19 @@ function Touch-OnlineMark {
 # "dv status" that waits without a word and can be cut. Keeps the online mark fresh, so other dvcl
 # windows / commands see the upload as alive and do not pause sync under it. Ends with the waited list.
 function Wait-Upload([int]$maxMin = 300) {
-    $sw = [Diagnostics.Stopwatch]::StartNew(); $last = -1
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $last = -1; $fails = 0
     while ($true) {
         Touch-OnlineMark
-        $r = Invoke-Dv (Status-Args $false) $true $true
+        # a status that fails or does not answer (weak connection) is asked again: sync stays on meanwhile
+        $r = Invoke-Dv (Status-Args $false) $true $true 180
+        if ($r.Code -ne 0) {
+            $fails++
+            Write-Log ('upload wait: dv status failed (' + $fails + '/8): ' + ((@($r.Lines) | Select-Object -Last 2) -join ' | '))
+            if ($fails -ge 8 -or $sw.Elapsed.TotalMinutes -ge $maxMin) { Fail ("Diversion did not answer " + $fails + " time(s) in a row while uploading: nothing submitted. What was uploaded stays uploaded: run the submit again later.") }
+            Say ("Diversion did not answer (" + $fails + "/8): asking again in 30 s, sync stays on so the upload goes on.") 'Yellow'
+            Sleep-Pumped 30000; continue
+        }
+        $fails = 0
         $st = Read-Status $r
         if ($st.Paused) { Write-Log 'upload wait: sync is paused'; return $st }
         if (-not $r.Upload) { break }
@@ -1664,7 +1803,7 @@ function Pause-Now([string]$why) {
     $r = Invoke-Dv @('workspace', 'pause')
     if ($r.Code -ne 0 -and ($r.Lines -join ' ') -notmatch 'already') { Fail ("dv workspace pause failed: " + ($r.Lines -join ' ')) }
     $st = Get-Pending $false
-    Write-Baseline $st.Files $st.Commit $false
+    Write-Baseline $st.Files $st.Commit $false $st.At
     if ($st.Branch) { Save-LastHead $st.Branch $st.Commit }
     Set-OfflineFlag $true; Clear-OnlineMark
     Say ("Stay offline: sync paused (" + $why + ").") 'Yellow'
@@ -2064,7 +2203,7 @@ function Save-Baseline($scan, [string]$commit) {
 
 # $trusted = $false: Diversion's list may be incomplete (read without waiting, or while an upload was
 # cut by a pause): the files dvcl already knew as pending are kept, else the new snapshot would hide them.
-function Write-Baseline($pendingFiles, [string]$commit, [bool]$trusted = $true) {
+function Write-Baseline($pendingFiles, [string]$commit, [bool]$trusted = $true, $since = $null) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $files = @($pendingFiles)
     if (-not $trusted -and (Test-Path -LiteralPath (Dvcl-File 'baseline.tsv'))) {
@@ -2077,6 +2216,20 @@ function Write-Baseline($pendingFiles, [string]$commit, [bool]$trusted = $true) 
         } catch { Write-Log ('baseline: earlier pending files not read: ' + $_.Exception.Message) }
     }
     $scan = Scan-Workspace
+    # pending new files are not in the depot: out of the snapshot (removed again = gone, not "deleted")
+    $nn = 0
+    foreach ($p in $files) { $pp = [string]$p.Path; if ((Kind-Letter $p.Kind) -eq 'A' -and $scan.ContainsKey($pp) -and $scan[$pp] -ne 'D') { [void]$scan.Remove($pp); $nn++ } }
+    # saved after Diversion's list was asked for: not in that list, so not known clean: kept as changed
+    $late = 0
+    if ($since) {
+        $cut = ([DateTime]$since).ToUniversalTime().AddSeconds(-2).Ticks
+        foreach ($k in @($scan.Keys)) {
+            $v = [string]$scan[$k]; if ($v -eq 'D') { continue }
+            $bar = $v.IndexOf('|'); $t = [int64]0
+            if ($bar -gt 0 -and [int64]::TryParse($v.Substring($bar + 1), [ref]$t) -and $t -ge $cut) { $scan[$k] = $v.Substring(0, $bar) + '|0'; $late++ }
+        }
+    }
+    if ($nn -or $late) { Write-Log ('baseline: ' + $nn + ' pending new file(s) left out, ' + $late + ' saved after the list kept as changed') }
     Save-Baseline $scan $commit
     Save-LastStatus $files
     Write-Timing ('baseline (' + $scan.Count + ' entries)') $sw.Elapsed.TotalMilliseconds

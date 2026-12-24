@@ -7,9 +7,11 @@
 #   link          build + install the Unreal link: closes Unreal first (as close-unreal) and reopens it after
 #   restart       restart the dvcl window
 #   probe         read-only Diversion command help (dv log / branch / merge / show), to tests\probe-dv.log
+#   (a PC Runner job: tools\job.ps1 <action> runs one of these without the watcher, same results in _run)
 #   timings       where the time goes: dv call durations from the workspace's dvcl log, to tests\timings.log
 #   release       'full', then commit + tag (VERSION) + push, only if all pass and no private word is staged
 #   publish       selftest, then the release's commit + tag + push (after a 'release' whose checks all passed)
+#   checks        every check of 'full', the dvcl window left open (no close, no restart)
 #   selftest      selftest only (the dvcl window is left as it is)
 #   fix-folders-dry  what 'dvcl fix-folders' would change in the workspace (read only), to tests\fix-folders.log
 #   push-branch   selftest, then commit to the branch named in _run\branch.txt (message _run\commit-message.txt)
@@ -92,19 +94,38 @@ function Do-Link {
     if (-not ($o -match '^OK installed')) { throw ((@(Select-String -Path "$RepoDir\ue\install.log" -Pattern ': error ' | Select-Object -First 12 | ForEach-Object { $_.Line }) + @($o | Select-Object -Last 3)) -join ' || ') }
     return ($o | Where-Object { $_ -match '^OK installed' } | Select-Object -First 1)
 }
+# one dv command with no keyboard (stdin closed: a question gets "no answer") and a time limit: the probe
+# never waits on a prompt. Output lines; the dv process this started is stopped at the limit.
+function Run-DvTimed([string[]]$a, [int]$sec = 30) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $dvExe = @(Get-Command dv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $psi.FileName = $(if ($dvExe.Count) { $dvExe[0].Source } else { 'dv' })
+    $psi.Arguments = (@($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    $psi.WorkingDirectory = (Get-Location).Path
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    $done = $p.WaitForExit($sec * 1000)
+    if (-not $done) { try { $p.Kill() } catch {}; $p.WaitForExit(5000) | Out-Null }
+    $lines = @(((@($o.Result, $e.Result) | Where-Object { $_ }) -join "`n") -split "`r?`n")
+    if (-not $done) { $lines += ('(no answer after ' + $sec + ' s: stopped)') } else { $lines += ('(exit ' + $p.ExitCode + ')') }
+    return ,$lines
+}
 function Do-Probe {
     $ws = Need-Workspace
-    $pl = New-Object System.Collections.Generic.List[string]
+    $out = Join-Path $RepoDir 'tests\probe-dv.log'
+    [System.IO.File]::WriteAllText($out, '')
     Push-Location $ws
+    $n = 0
     try {
-        $last = ''; foreach ($l in @(& dv log -n 1 2>&1)) { if ([string]$l -match '(dv\.commit\.\d+)') { $last = $Matches[1]; break } }
-        foreach ($a in @(,@('workspace'))) {
-            $pl.Add('==== dv ' + ($a -join ' '))
-            foreach ($l in @(& dv @a 2>&1 | ForEach-Object { [string]$_ } | Select-Object -First 60)) { $pl.Add($l) }
+        foreach ($a in @(@('merge', '-l'), @('merge', '--help'), @('branch', '--help'), @('lock', '--help'), @('lock'), @('log', '--help'), @('show', 'dv.commit.184', '--color', 'never'), @('log', '-n', '12', '--date', 'iso'))) {
+            $l = @('==== dv ' + ($a -join ' ')) + @(Run-DvTimed $a 30 | Select-Object -First 80)
+            [System.IO.File]::AppendAllLines($out, [string[]]$l); $n += $l.Count
         }
     } finally { Pop-Location }
-    [System.IO.File]::WriteAllLines((Join-Path $RepoDir 'tests\probe-dv.log'), [string[]]$pl)
-    return ([string]$pl.Count + ' lines to tests\probe-dv.log')
+    return ([string]$n + ' lines to tests\probe-dv.log')
 }
 # where the time goes: dvcl's own TIMING lines and the duration of each dv call, from the workspace's dvcl log
 function Do-Timings {
@@ -186,6 +207,12 @@ function Do-PushBranch {
         return ('pushed ' + $br + ' ' + (git rev-parse --short HEAD))
     } finally { Pop-Location }
 }
+# every check of 'full' but the dvcl window is left open (the PC is in use)
+function Run-Checks {
+    $ok = (Step 'selftest' { Do-Selftest }); if ($ok) { $ok = (Step 'args' { Do-Args }) }; if ($ok) { $ok = (Step 'check-dv' { Do-CheckDv }) }
+    if ($ok) { $ok = (Step 'selection' { Do-Selection }) }; if ($ok) { $ok = (Step 'run-all' { Do-RunAll }) }
+    return $ok
+}
 function Run-Full {
     $ok = (Step 'selftest' { Do-Selftest }); if ($ok) { $ok = (Step 'args' { Do-Args }) }; if ($ok) { $ok = (Step 'check-dv' { Do-CheckDv }) }
     if ($ok) { [void](Step 'close-window' { Stop-Window }); $ok = (Step 'selection' { Do-Selection }) }; if ($ok) { $ok = (Step 'run-all' { Do-RunAll }) }
@@ -195,6 +222,7 @@ function Run-Full {
 $actions = @{
     'test'         = { if ((Step 'selftest' { Do-Selftest }) -and (Step 'check-ignore' { Do-CheckIgnore })) { [void](Step 'restart' { Do-Restart }) } }
     'full'         = { [void](Run-Full); [void](Step 'restart' { Do-Restart }) }
+    'checks'       = { [void](Run-Checks) }
     'close-unreal' = { [void](Step 'close-unreal' { Do-CloseUnreal }) }
     'open-unreal'  = { [void](Step 'open-unreal' { Do-OpenUnreal }) }
     'link'         = { $was = [bool](Get-Process UnrealEditor -ErrorAction SilentlyContinue)

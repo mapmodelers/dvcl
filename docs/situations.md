@@ -20,10 +20,14 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 |---|---|
 | A file of the submit changed on the branch after your workspace's commit | Refused: get latest first (you choose which version each file keeps), then submit. Nobody's version is overwritten unseen. |
 | Diversion has not finished uploading your changes | It waits, then submits. A submit never goes out with a partial upload. |
+| Diversion does not answer while uploading (weak connection) | Asked again, up to 8 times and 3 minutes each, with sync left on so the upload goes on. Then nothing is submitted; what was uploaded stays uploaded for the next try. |
+| Several changelists to submit | `dvcl submit <cl1> <cl2> -y`: online once, one commit each in the order given, the offline record once at the end. It stops at the first one that fails and says which went in. |
+| A file saved while the submit runs | Kept as changed in the offline record (it was not in Diversion's list), so it stays in the list for the next submit. |
 | Too many files for one command line | Several Diversion commits ("part i/n"). A last part with nothing left is fine. A part that fails leaves the rest in the changelist. |
 | Big files | Before the submit: the size it adds to the history and the files over 50 MB. |
 | The changelist was made on another branch | Refused: switch back, or move its files to a changelist of this branch. |
 | The changelist holds folder entries (older dvcl) | Refused: `dvcl fix-folders <cl>` turns them into their files first (`--dry` shows what it does). |
+| Files of the submit are locked | The preview (command line) says so, with who holds the lock, before you confirm. |
 | After the submit | The offline record is taken again at the new commit. |
 
 ## Changelists
@@ -31,6 +35,8 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 | Situation | What dvcl does |
 |---|---|
 | A new folder | Listed as its files (ignore rules applied). A changelist holds files only. |
+| A deleted folder | Listed as its deleted files: a submit sends the ones chosen, not everything under the folder. |
+| A new file you removed again | Gone from the list, not shown as deleted. |
 | Adding through a folder or a wildcard | Only unassigned files are taken. Files of other changelists stay where they are and are counted (`--take` takes them too). A file named exactly, a #number or Unreal's list moves as asked. |
 | A file of a changelist is no longer pending | Shown as not pending. `dvcl clean` removes such entries. |
 
@@ -55,11 +61,14 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 |---|---|
 | Switching with pending files | Refused, unless you take them along on purpose (`--take`). Refused while Unreal is open. |
 | Merge conflicts | Resolved in Diversion (`dvcl merge-preview <branch>` opens its preview). |
+| Merging a branch named `<parent>-...` | Into `<parent>` by default, when that branch exists (`--into` to choose). `--delete` deletes the branch once merged. |
+| A new branch name breaks the workspace's rule | Warned and asked. The rule is `.dvcl\branch-rule.txt`: a regular expression, then what it means. No file, no rule. |
+| Deleting a branch | Refused on the current branch, with a workspace on it, or with dvcl changelists made on it. Not merged: refused (`--force` on the command line), or asked again in the window. Window: right-click the branch in Branches. |
 
 ## Planned
 
-- Locks: refuse a submit of a file someone else locked; optional lock when an Unreal asset is first changed.
 - Open Diversion merges shown in the state bar.
+- Locks: an optional lock when an Unreal asset is first changed.
 - Back out a commit.
 - Text files: a three-way merge instead of only yours or the branch's.
-- Branch names checked, a merged branch's commits in the graph, branch delete, the branch in Unreal's title bar.
+- A merged branch's commits in the commit graph; the branch in Unreal's title bar.

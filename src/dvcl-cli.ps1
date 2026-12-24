@@ -42,7 +42,8 @@ Run inside a Diversion workspace (any subfolder).
                                 wildcard only unassigned files are taken (--take: also other changelists')
   dvcl remove <spec...>         move files back to default
   dvcl delete <cl>              delete <cl> (its files go back to default)
-  dvcl submit <cl> [-y]         commit ONLY <cl>'s files with its description, then close it
+  dvcl submit <cl> [<cl2>...] [-y]         commit ONLY <cl>'s files with its description, then close it;
+                                          several: online once, one commit each in the order given
   dvcl submit default "msg"     commit the unassigned files
   dvcl submit-files @list @msg  commit exactly these files (one path per line) with this message (used by Unreal)
   dvcl revert-files <file...>   discard these files' changes, whatever their changelist (used by Unreal)
@@ -56,9 +57,14 @@ Run inside a Diversion workspace (any subfolder).
   dvcl get --take-incoming      the branch's version of each (yours copied to .dvcl\get-backup first)
   dvcl get --keep-mine [@list]  yours of each (or only of the files in @list, the branch's for the rest)
   dvcl branches                 list branches (current first); changelists remember their branch
-  dvcl branch new <name>        create a branch from the current branch's head (workspace stays put)
+  dvcl branch new <name>        create a branch from the current branch's head (workspace stays put); warns
+                                when the name breaks the workspace's rule (.dvcl\branch-rule.txt: a regex)
   dvcl branch switch <name>     switch the workspace (refused with pending files; --take brings them along)
-  dvcl merge <branch> [--into <b>]  merge a branch (into the current one by default); conflicts in the Diversion app
+  dvcl branch delete <name>     delete a merged branch (refused while a workspace or a changelist is on it;
+                                --force: also when not merged)
+  dvcl merge <branch> [--into <b>] [--delete]  merge a branch (into the current one by default; job001-try002
+                                into job001 when that branch exists); --delete: delete it once merged;
+                                conflicts in the Diversion app
   dvcl merge-preview <branch>   open Diversion's merge preview in the browser
   dvcl sync on|off              go online (resume sync) / offline (pause sync). Offline, dvcl finds
                                 your changes by scanning the folder; shelve makes a local copy
@@ -282,6 +288,11 @@ function Run-SelfTest {
             MkF 'Game/Content/NF/a.uasset' 'a'; MkF 'Game/Content/NF/sub/b.uasset' 'b'; MkF 'Game/Content/NF/x.tmp' 'ignored'
             $ex = Expand-NewFolders @([pscustomobject]@{ Index = 1; Kind = 'New'; Path = 'Game/Content/NF'; Old = $null }, [pscustomobject]@{ Index = 2; Kind = 'Modified'; Path = 'Game/Content/A.uasset'; Old = $null })
             $exP = @($ex | ForEach-Object { $_.Path })
+            # a folder listed with its files is not walked, a folder in a walked one is walked with it, empty = gone
+            $exL = Expand-NewFolders @([pscustomobject]@{ Index = 1; Kind = 'New'; Path = 'Game/Content/NF'; Old = $null }, [pscustomobject]@{ Index = 2; Kind = 'New'; Path = 'Game/Content/NF/a.uasset'; Old = $null }); $wL = $script:ExpandWalked
+            MkF 'Game/Content/EF/keep.tmp' 'ignored only'
+            $exN = Expand-NewFolders @([pscustomobject]@{ Index = 1; Kind = 'New'; Path = 'Game/Content/NF'; Old = $null }, [pscustomobject]@{ Index = 2; Kind = 'New'; Path = 'Game/Content/NF/sub'; Old = $null }, [pscustomobject]@{ Index = 3; Kind = 'New'; Path = 'Game/Content/EF'; Old = $null }); $wN = $script:ExpandWalked
+            T "status: new folders fast (listed with files = not walked, nested = walked once, nothing kept = gone)" ($exL.Count -eq 1 -and $wL -eq 0 -and $exN.Count -eq 2 -and $wN -eq 2 -and (@($exN | ForEach-Object { $_.Path }) -join ',') -eq 'Game/Content/NF/a.uasset,Game/Content/NF/sub/b.uasset') ('listed ' + $exL.Count + '/' + $wL + ' nested ' + $exN.Count + '/' + $wN + ' ' + (@($exN | ForEach-Object { $_.Path }) -join ','))
             T "status: a new folder is listed as its files, ignored ones left out" ($ex.Count -eq 3 -and $exP -contains 'Game/Content/NF/a.uasset' -and $exP -contains 'Game/Content/NF/sub/b.uasset' -and $exP -contains 'Game/Content/A.uasset' -and $ex[2].Index -eq 3) ($exP -join ',')
             [void](New-CL 'fold1' 'folder entry'); [void](New-CL 'other1' 'holds b'); Load-Db
             [void](Find-CL 'fold1').files.Add('Game/Content/NF'); [void](Find-CL 'other1').files.Add('Game/Content/NF/sub/b.uasset'); Save-Db
@@ -300,6 +311,46 @@ function Run-SelfTest {
             T "submit: a later part with nothing left is not an error, the new commit id is kept" ($spOk -eq $true -and $script:DvCalls -eq 2 -and $script:LastCommitId -eq 'dv.commit.9') ([string]$spOk + ' calls ' + $script:DvCalls + ' id ' + $script:LastCommitId)
             $nh = ''; try { [void](New-CL '--help' '') } catch { $nh = [string]$_ }
             T "new: a name starting with - is refused" ($nh -like '*not a changelist name*') $nh
+            # ---- branch names: the workspace's rule, parent from the name
+            [System.IO.File]::WriteAllLines((Dvcl-File 'branch-rule.txt'), [string[]]@('# team rule', '^((rel|fix|try|job)\d{3}-)?(job|rel|fix|try)\d{3}$', 'jobNNN from main, <parent>-jobNNN from a branch'))
+            $bp1 = Branch-NameProblem 'job004'; $bp2 = Branch-NameProblem 'job004-try001'; $bp3 = Branch-NameProblem 'rural'
+            Remove-Item -LiteralPath (Dvcl-File 'branch-rule.txt'); $bp4 = Branch-NameProblem 'rural'
+            T "branch names: the workspace's rule checked (with its text), no rule = any name" (-not $bp1 -and -not $bp2 -and $bp3 -like "*'rural' does not follow*jobNNN from main*" -and -not $bp4) $bp3
+            T "merge: a branch named <parent>-... goes back into its parent by default (longest), else none" ((Branch-Parent 'job004-try001' @('main', 'job004', 'job004-try001')) -eq 'job004' -and (Branch-Parent 'job004-try001-fix002' @('job004', 'job004-try001')) -eq 'job004-try001' -and (Branch-Parent 'job01-rural' @('main', 'job01-rural')) -eq '') 
+            # ---- branch delete: merged or not, what blocks it; locks on a submit
+            $origDv = ${function:Invoke-Dv}
+            Set-Item function:script:Invoke-Dv { param([string[]]$a, [bool]$q) if ($a[0] -eq 'log') { return [pscustomobject]@{ Code = 0; Lines = @('', 'commit dv.commit.184 (dv.branch.1)', 'Author: a <a@x.y>', 'Date:   2026-11-21T22:25:06Z', '', "`tMerge branch job01-rural into main", '', '', 'commit dv.commit.177 (dv.branch.1)', 'Author: a <a@x.y>', 'Date:   2026-11-21T10:00:00Z', '', "`tsomething", '') } }; if ($a[0] -eq 'show') { return [pscustomobject]@{ Code = 0; Lines = @('', 'commit dv.commit.184 (dv.branch.1)', 'Merge:  dv.commit.183', 'Author: a <a@x.y>') } }; if ($a[0] -eq 'lock') { return [pscustomobject]@{ Code = 0; Lines = @('Game/Content/A.uasset locked by sam') } }; return [pscustomobject]@{ Code = 0; Lines = @() } }
+            try { $bm1 = Branch-Merged 'job01-rural' 'dv.commit.183'; $bm2 = Branch-Merged 'job01' 'dv.commit.150'; $bm3 = Branch-Merged 'fresh' 'dv.commit.177'; $bm4 = Branch-Merged 'job01-rural' 'dv.commit.190'; $lnt = Lock-Note @([pscustomobject]@{ Path = 'Game/Content/A.uasset' }, [pscustomobject]@{ Path = 'Game/Content/C.uasset' }) } finally { Set-Item function:script:Invoke-Dv $origDv }
+            T "branch delete: merged = its head merged in, or its head in this branch's history; a name alone is not enough" ($bm1 -and -not $bm2 -and $bm3 -and -not $bm4) ("$bm1 $bm2 $bm3 $bm4")
+            T "submit: locks on its files said (path, who)" ($lnt -eq 'Locked: 1 file(s) of this submit (Game/Content/A.uasset by sam).') $lnt
+            $script:Branch = 'job003'; [void](New-CL 'onjob3' 'x'); $script:Branch = ''
+            $origBr = ${function:Branch-Rows}; $origCb = ${function:Current-Branch}; $origBm = ${function:Branch-Merged}
+            Set-Item function:script:Branch-Rows { @([pscustomobject]@{ Name = 'main'; Head = 'dv.commit.9'; Workspaces = 'Town @ PC1 (this)' }, [pscustomobject]@{ Name = 'job001'; Head = 'dv.commit.8'; Workspaces = '' }, [pscustomobject]@{ Name = 'job002'; Head = 'dv.commit.7'; Workspaces = 'Town @ PC2' }, [pscustomobject]@{ Name = 'job003'; Head = 'dv.commit.6'; Workspaces = '' }, [pscustomobject]@{ Name = 'job005'; Head = 'dv.commit.5'; Workspaces = '' }) }
+            Set-Item function:script:Current-Branch { 'main' }
+            Set-Item function:script:Branch-Merged { param($n, $h) $n -eq 'job001' }
+            try { $dq = @((Get-BranchDeleteProblem 'main' $false), (Get-BranchDeleteProblem 'job002' $false), (Get-BranchDeleteProblem 'job003' $false), (Get-BranchDeleteProblem 'job001' $false), (Get-BranchDeleteProblem 'job004' $false), (Get-BranchDeleteProblem 'job005' $false), (Get-BranchDeleteProblem 'job005' $true)) }
+            finally { Set-Item function:script:Branch-Rows $origBr; Set-Item function:script:Current-Branch $origCb; Set-Item function:script:Branch-Merged $origBm; Remove-CL 'onjob3' }
+            T "branch delete: refused on the current branch, with a workspace or a changelist on it, unknown or not merged (unless --force)" ($dq[0] -like '*workspace is on*' -and $dq[1] -like '*workspaces are on it*Town @ PC2*' -and $dq[2] -like '*changelists were made on it*onjob3*' -and $dq[3] -eq '' -and $dq[4] -like "*no branch 'job004'*" -and $dq[5] -like '*not merged*--force*' -and $dq[6] -eq '') ($dq -join ' || ')
+            # ---- the offline record: a file saved after Diversion's list stays changed; a pending new file removed is gone
+            # (the record and the list are put back after these two tests: the ones after them build on the earlier record)
+            $bkBase = [System.IO.File]::ReadAllBytes((Dvcl-File 'baseline.tsv')); $lsF = Dvcl-File 'last-status.tsv'; $bkLs = $(if (Test-Path -LiteralPath $lsF) { [System.IO.File]::ReadAllBytes($lsF) } else { $null })
+            MkF 'Game/Content/R/old.uasset' 'old'; [System.IO.File]::SetLastWriteTimeUtc((Full-Path 'Game/Content/R/old.uasset'), [DateTime]::UtcNow.AddHours(-1))
+            MkF 'Game/Content/R/newp.uasset' 'new pending'
+            $tList = [DateTime]::UtcNow.AddSeconds(-1)
+            MkF 'Game/Content/R/late.uasset' 'saved during the submit'
+            Write-Baseline @([pscustomobject]@{ Index = 1; Kind = 'New'; Path = 'Game/Content/R/newp.uasset'; Old = $null }) 'dv.commit.7' $true $tList
+            Save-LastStatus @()
+            Remove-Item -LiteralPath (Full-Path 'Game/Content/R/newp.uasset')
+            $rk = @{}; $offR = Get-OfflinePending; foreach ($x in $offR) { $rk[$x.Path] = $x.Kind }
+            T "record: a file saved after Diversion's list stays changed, an old one clean, a removed new one gone (not deleted)" ($rk['Game/Content/R/late.uasset'] -eq 'Modified' -and -not $rk.ContainsKey('Game/Content/R/old.uasset') -and -not $rk.ContainsKey('Game/Content/R/newp.uasset')) ((@($rk.Keys | Where-Object { $_ -like 'Game/Content/R/*' } | ForEach-Object { $_ + '=' + $rk[$_] })) -join ',')
+            # ---- a deleted folder: its deleted files, from the record
+            MkF 'Game/Content/DF/one.uasset' '1'; MkF 'Game/Content/DF/two.uasset' '2'
+            Write-Baseline @() 'dv.commit.7' $true
+            Remove-Item -LiteralPath (Full-Path 'Game/Content/DF') -Recurse -Force
+            $xd = Expand-DeletedFolders @([pscustomobject]@{ Index = 1; Kind = 'Deleted'; Path = 'Game/Content/DF'; Old = $null }, [pscustomobject]@{ Index = 2; Kind = 'Modified'; Path = 'Game/Content/A.uasset'; Old = $null })
+            T "status: a deleted folder is listed as its deleted files (a submit then sends only those chosen)" ((@($xd | ForEach-Object { $_.Kind[0] + ':' + $_.Path }) -join ',') -eq 'D:Game/Content/DF/one.uasset,D:Game/Content/DF/two.uasset,M:Game/Content/A.uasset') ((@($xd | ForEach-Object { $_.Kind + ':' + $_.Path })) -join ',')
+            [System.IO.File]::WriteAllBytes((Dvcl-File 'baseline.tsv'), $bkBase); if ($null -ne $bkLs) { [System.IO.File]::WriteAllBytes($lsF, $bkLs) } else { Remove-Item -LiteralPath $lsF -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath (Full-Path 'Game/Content/R') -Recurse -Force -ErrorAction SilentlyContinue
             # ---- get latest: files changed here and on the branch
             MkF 'Game/Content/G/a.uasset' 'mine-a'; MkF 'Game/Content/G/b.uasset' 'mine-b'; MkF 'Game/Content/G/n.txt' 'mine-n'
             $gp = @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/a.uasset' }, [pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/b.uasset' }, [pscustomobject]@{ Kind = 'Deleted'; Path = 'Game/Content/G/d.uasset' }, [pscustomobject]@{ Kind = 'Renamed'; Path = 'Game/Content/G/n.txt'; Old = 'Game/Content/G/o.txt' }, [pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/only-mine.uasset' })
@@ -332,6 +383,10 @@ function Run-SelfTest {
             $script:CheckOutOfDate = $true; $odm = ''
             try { Submit-Items 'default' @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/a.uasset' }) 'm' } catch { $odm = [string]$_ } finally { $script:CheckOutOfDate = $false; Set-Item function:script:Get-Pending $origGp; Set-Item function:script:Incoming-Detail $origId }
             T "submit: refused when a file changed on the branch after the workspace's commit" ($odm -like '*1 file(s) changed on the branch*dv.commit.6 by sam*Get latest first*') $odm
+            Set-Item function:script:Get-Pending { param($w) [pscustomobject]@{ Files = @(); Commit = 'dv.commit.6'; Paused = $false } }
+            Set-Item function:script:Incoming-Detail { param($c) }
+            try { $od0 = @(Find-OutOfDate @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/Content/G/a.uasset' })) } finally { Set-Item function:script:Get-Pending $origGp; Set-Item function:script:Incoming-Detail $origId }
+            T "submit: nothing newer on the branch = nothing out of date (the submit goes on)" ($od0.Count -eq 0) ([string]$od0.Count)
             $big = Full-Path 'Game/Content/G/big.bin'; $fs = [System.IO.File]::Create($big); $fs.SetLength(60MB); $fs.Close()
             $ss = Size-Summary @([pscustomobject]@{ Path = 'Game/Content/G/big.bin' }, [pscustomobject]@{ Path = 'Game/Content/G/b.uasset' }, [pscustomobject]@{ Path = 'Game/Content/G/none.uasset' })
             T "submit: size shown, files over 50 MB named" ($ss -like '60.0 MB in 2 file(s); 1 over 50 MB (largest Game/Content/G/big.bin, 60.0 MB)') $ss
@@ -544,6 +599,35 @@ function Submit-Cli([string]$name, $argv, [bool]$yes) {
     $st = Wait-Upload
     # paused while dv was waiting for the upload (stay offline, another dvcl): the list is not complete
     if ($st.Paused) { Fail "sync was paused before Diversion finished uploading: nothing submitted. Run the submit again (big uploads can take a while)." }
+    Submit-One $name $argv $yes $st
+    Record-AfterSubmit
+}
+
+# Several changelists in one go: online once, one commit each in the order given, the record once at the
+# end. One that fails stops it there, and it says which ones went in.
+function Submit-Many([string[]]$names, [bool]$yes) {
+    $st = Wait-Upload
+    if ($st.Paused) { Fail "sync was paused before Diversion finished uploading: nothing submitted. Run the submit again (big uploads can take a while)." }
+    $done = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($n in $names) {
+            if ($done.Count) { $st = Get-Pending $false }
+            Say ("---- " + ($done.Count + 1) + "/" + $names.Count + ": " + $n) 'Cyan'
+            Submit-One $n @($n) $yes $st
+            $done.Add($n)
+        }
+    } catch {
+        $rest = @($names | Select-Object -Skip ($done.Count + 1))
+        Say ("Submitted: " + $(if ($done.Count) { $done -join ', ' } else { 'none' }) + ". Stopped at '" + $names[$done.Count] + "'." + $(if ($rest.Count) { " Not tried: " + ($rest -join ', ') + "." } else { '' })) 'Yellow'
+        if ($done.Count) { Record-AfterSubmit }
+        throw
+    }
+    Record-AfterSubmit
+    Say ("Submitted " + $done.Count + " changelist(s): " + ($done -join ', ') + ".") 'Green'
+}
+
+# One changelist (or default with a message) against Diversion's list $st: checks, preview, confirm, commit
+function Submit-One([string]$name, $argv, [bool]$yes, $st) {
             if ($name -ieq 'default') {
                 $desc = (Read-TextArg ((@($argv | Select-Object -Skip 1) -join ' ').Trim())).Trim()
                 if (-not $desc) { Fail "default needs a message: dvcl submit default ""your message""" }
@@ -564,9 +648,9 @@ function Submit-Cli([string]$name, $argv, [bool]$yes) {
             Say ("Submit '" + $name + "' : """ + $desc + """") 'Cyan'
             foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
             Say ("   " + (Size-Summary $items)) 'Gray'
+            $ln = Lock-Note $items; if ($ln) { Say ("   " + $ln) 'Yellow' }
             Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $yes
             Submit-Items $name $items $desc $st.Files
-            Record-AfterSubmit
 }
 
 # after a submit the workspace is at a new commit: the offline record is taken again there
@@ -667,8 +751,17 @@ try {
         'submit' {
             $name = $argv[0]; if (-not $name) { Fail "usage: dvcl submit <cl>  |  dvcl submit default ""message""" }
             # offline: online for this submit only, then offline again (as the window does)
-            $script:SubName = $name; $script:SubArgs = $argv; $script:SubYes = $yes
-            With-Sync { Submit-Cli $script:SubName $script:SubArgs $script:SubYes }
+            $names = @($argv | Where-Object { $_ -and -not ([string]$_).StartsWith('-') })
+            if ($name -ine 'default' -and $names.Count -gt 1) {
+                # several changelists: all known before going online, else nothing is done
+                Load-Db
+                foreach ($n in $names) { if (-not (Find-CL $n)) { Fail ("no changelist '" + $n + "': nothing submitted") } }
+                $script:SubNames = [string[]]$names; $script:SubYes = $yes
+                With-Sync { Submit-Many $script:SubNames $script:SubYes }
+            } else {
+                $script:SubName = $name; $script:SubArgs = $argv; $script:SubYes = $yes
+                With-Sync { Submit-Cli $script:SubName $script:SubArgs $script:SubYes }
+            }
         }
 
         'safety' {
@@ -732,6 +825,7 @@ try {
                     Say ('Submit ' + $items.Count + ' file(s): "' + $script:SfDesc + '"') 'Cyan'
                     foreach ($p in $items) { Say ("   {0}  {1}" -f (Kind-Letter $p.Kind), $p.Path) }
                     Say ("   " + (Size-Summary $items)) 'Gray'
+                    $ln = Lock-Note $items; if ($ln) { Say ("   " + $ln) 'Yellow' }
                     Confirm-Or-Exit ("Commit these " + $items.Count + " path(s)?") $script:SfYes
                     Submit-Items '' $items $script:SfDesc $st.Files
                     Record-AfterSubmit
@@ -753,6 +847,8 @@ try {
             switch ($sub) {
                 'new' {
                     if ($bn -notmatch '^[A-Za-z0-9_\-\.]{1,60}$') { Fail "usage: dvcl branch new <name> (letters, digits, _ - .)" }
+                    $np = Branch-NameProblem $bn
+                    if ($np) { Say ("WARNING: " + $np) 'Yellow'; Confirm-Or-Exit ("Create '" + $bn + "' anyway?") $yes }
                     $from = (Get-Pending $false).Branch
                     $script:BrName = $bn
                     With-Sync { $r = Invoke-Dv @('branch', '-c', $script:BrName, '--no-checkout'); if ($r.Code -ne 0) { Fail ("dv branch failed: " + ($r.Lines -join ' ')) } }
@@ -763,14 +859,24 @@ try {
                     $script:BrName = $bn; $script:BrTake = $take
                     With-Sync { Switch-Branch $script:BrName $script:BrTake }
                 }
-                default { Fail "usage: dvcl branch new <name>  |  dvcl branch switch <name> [--take]  (list: dvcl branches)" }
+                'delete' {
+                    $why = Get-BranchDeleteProblem $bn ($argv -contains '--force')
+                    if ($why) { Fail ("not deleted: " + $why) }
+                    Confirm-Or-Exit ("Delete branch '" + $bn + "'?") $yes
+                    $script:BrName = $bn
+                    With-Sync { Remove-Branch $script:BrName }
+                }
+                default { Fail "usage: dvcl branch new <name>  |  dvcl branch switch <name> [--take]  |  dvcl branch delete <name> [--force]  (list: dvcl branches)" }
             }
         }
 
         'merge' {
             $from = [string]$argv[0]; if (-not $from -or $from -like '--*') { Fail "usage: dvcl merge <branch> [--into <branch>] [-y]" }
             $i = [Array]::IndexOf([string[]]$argv, '--into'); $into = $(if ($i -ge 0 -and $argv.Count -gt $i + 1) { [string]$argv[$i + 1] } else { '' })
-            $cur = (Get-Pending $false).Branch; $dest = $(if ($into) { $into } else { $cur })
+            $cur = (Get-Pending $false).Branch
+            # a branch named after another plus "-...": back into that one by default
+            if (-not $into) { $par = Branch-Parent $from @(Get-Branches); if ($par -and $par -ine $cur) { $into = $par; Say ("'" + $from + "' was made from '" + $par + "' (its name): merging into '" + $par + "' (--into to choose)") 'Gray' } }
+            $dest = $(if ($into) { $into } else { $cur })
             if ($dest -ieq $cur) {
                 if (Find-UeEngine) { Fail "Unreal is open: close it first (the merge writes into this workspace)" }
                 $pf = @(Get-OfflinePendingOrOnline)
@@ -779,6 +885,11 @@ try {
             Say ("Merge '" + $from + "' into '" + $dest + "'. Conflicts are resolved in the Diversion app (dvcl merge-preview " + $from + " shows them first, in the browser).") 'Cyan'
             Confirm-Or-Exit ("Merge now?") $yes
             $script:MgArgs = @('merge', $from); if ($into) { $script:MgArgs += @('--into', $into) }
+            if ($argv -contains '--delete') {
+                Load-Db; $mcl = @($script:CLs | Where-Object { ([string]$_.branch) -ieq $from } | ForEach-Object { '#' + $_.id + ' ' + $_.name })
+                if ($mcl.Count) { Fail ("--delete: dvcl changelists were made on '" + $from + "' (" + ($mcl -join ', ') + "): move their files first") }
+                $script:MgArgs += '--delete-branch'; Say ("'" + $from + "' is deleted once the merge is done.") 'Gray'
+            }
             With-Sync { $r = Invoke-Dv $script:MgArgs; if ($r.Code -ne 0) { Fail ("dv merge failed: " + ($r.Lines -join ' ')) } }
             Say ("Merged '" + $from + "' into '" + $dest + "'. Open merges with conflicts: dv merge -l, resolve them in the Diversion app.") 'Green'
         }

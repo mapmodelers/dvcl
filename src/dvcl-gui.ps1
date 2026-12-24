@@ -562,6 +562,19 @@ function Apply-Branches($r) {
 function Do-LoadBranches { Start-BranchesAsync $true }
 $btnBrLoad.Add_Click({ Do-LoadBranches })
 $lvBr.Add_DoubleClick({ if ($lvBr.SelectedItems.Count) { Do-BranchSwitch ([string]$lvBr.SelectedItems[0].Tag) } })
+# right-click a branch: switch to it, merge it into the current one, delete it (the header keeps its column menu)
+$brRowMenu = New-Object System.Windows.Forms.ContextMenuStrip
+foreach ($mm in @(@('Switch to this branch', { Do-BranchSwitch ([string]$lvBr.SelectedItems[0].Tag) }), @('Merge it into the current branch...', { Do-BranchMerge ([string]$lvBr.SelectedItems[0].Tag) }), @('Delete branch...', { Do-BranchDelete ([string]$lvBr.SelectedItems[0].Tag) }))) {
+    $mi0 = New-Object System.Windows.Forms.ToolStripMenuItem([string]$mm[0]); $mi0.Add_Click($mm[1]); [void]$brRowMenu.Items.Add($mi0)
+}
+$lvBr.Add_MouseUp({
+    param($s, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+    $hit = $lvBr.HitTest($e.Location); if (-not $hit.Item) { return }
+    $lvBr.SelectedItems.Clear(); $hit.Item.Selected = $true
+    try { Theme-Strip $brRowMenu } catch {}
+    $brRowMenu.Show($lvBr, $e.Location)
+})
 Register-Pad 'branches' 'Branches' $padBranches 'bottom'
 foreach ($id in @($script:Pads.Keys)) { Dock-Pad $id $script:Pads[$id].Home -1 $false }
 
@@ -1981,6 +1994,8 @@ function Do-BranchNew {
     $name = Ask-Branch 'New branch' ("Name of the new branch, made from the head of " + $script:Branch + " (letters, digits, _ - .).`r`nThe workspace stays on " + $script:Branch + ".") ''
     if (-not $name) { return }
     if ($name -notmatch '^[A-Za-z0-9_\-\.]{1,60}$') { [void][System.Windows.Forms.MessageBox]::Show($form, 'Use letters, digits, _ - . (max 60).', 'New branch', 'OK', 'Warning'); return }
+    $np = Branch-NameProblem $name
+    if ($np -and -not (Ask-YesNo ($np + "`r`n`r`nCreate it anyway?") 'New branch')) { return }
     $script:BrName = $name
     Begin-Op ('Creating branch ' + $name)
     try {
@@ -1988,10 +2003,10 @@ function Do-BranchNew {
         try { Run-Busy { $r = Invoke-Dv @('branch', '-c', $script:BrName, '--no-checkout'); if ($r.Code -ne 0) { Fail ("dv branch failed: " + ($r.Lines -join ' ')) }; Say ("Branch '" + $script:BrName + "' created. Switch to it: Branch > Switch to...") 'Green' } 'Creating branch' } finally { Back-Offline }
     } finally { End-Op }
 }
-function Do-BranchMerge {
+function Do-BranchMerge([string]$from = '') {
     if (Op-Busy) { return }
-    $from = Ask-Branch 'Merge a branch' ("Merge which branch into " + $script:Branch + "? Conflicts are resolved in the Diversion app.") ''
-    if (-not $from) { return }
+    if (-not $from) { $from = Ask-Branch 'Merge a branch' ("Merge which branch into " + $script:Branch + "? Conflicts are resolved in the Diversion app.") '' }
+    if (-not $from -or $from -ieq $script:Branch) { return }
     if (Find-UeEngine) { [void][System.Windows.Forms.MessageBox]::Show($form, 'Unreal is open: close it first (the merge writes into this workspace).', 'Merge', 'OK', 'Warning'); return }
     if (@($script:Pending).Count) { [void][System.Windows.Forms.MessageBox]::Show($form, ([string]@($script:Pending).Count + ' pending file(s): submit or shelve them before merging into ' + $script:Branch + '.'), 'Merge', 'OK', 'Warning'); return }
     if (-not (Ask-YesNo ("Merge '" + $from + "' into '" + $script:Branch + "' now?") 'Merge')) { return }
@@ -2001,6 +2016,27 @@ function Do-BranchMerge {
         if (-not (Ensure-Online 'Merge')) { Back-Offline; return }
         try { Run-Busy { $r = Invoke-Dv @('merge', $script:BrName); if ($r.Code -ne 0) { Fail ("dv merge failed: " + ($r.Lines -join ' ')) }; Say ("Merged '" + $script:BrName + "'. Conflicts, if any: resolve them in the Diversion app.") 'Green' } 'Merging' } finally { Back-Offline }
         Refresh-All
+    } finally { End-Op }
+}
+
+# Delete a branch (Branches panel, right-click): refused on the current branch, with a workspace or a dvcl
+# changelist on it; not merged = asked again (it can lose its commits)
+function Do-BranchDelete([string]$name) {
+    if (Op-Busy) { return }
+    if (-not $name) { return }
+    $script:BrDelWhy = ''; $script:BrDelOk = $false
+    Run-Busy { $script:BrDelWhy = Get-BranchDeleteProblem $name $false; $script:BrDelOk = $true } 'Checking the branch'
+    if (-not $script:BrDelOk) { return }
+    if ($script:BrDelWhy) {
+        if ($script:BrDelWhy -notlike '*is not merged*') { [void][System.Windows.Forms.MessageBox]::Show($form, ('Not deleted: ' + $script:BrDelWhy), 'Delete branch', 'OK', 'Warning'); return }
+        if (-not (Ask-YesNo ($script:BrDelWhy + "`r`n`r`nDelete it anyway?") 'Delete branch')) { return }
+    } elseif (-not (Ask-YesNo ("Delete branch '" + $name + "'? It is merged into " + $script:Branch + ".") 'Delete branch')) { return }
+    $script:BrName = $name
+    Begin-Op ('Deleting branch ' + $name)
+    try {
+        if (-not (Ensure-Online 'Delete branch')) { Back-Offline; return }
+        try { Run-Busy { Remove-Branch $script:BrName } 'Deleting the branch' } finally { Back-Offline }
+        Start-BranchesAsync $true
     } finally { End-Op }
 }
 

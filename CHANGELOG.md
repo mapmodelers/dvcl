@@ -2,6 +2,24 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.41.1 - 2026-12-24
+
+- Fixed: every submit was refused ("1 file(s) changed on the branch (:  by , )") when nothing on the branch was newer (0.40.0, 0.41.0).
+- Faster: an online status with many new folders took 3 to 8 minutes, 4 to 6 times in a submit. A folder Diversion lists with its files is not walked any more, a folder inside another one is walked with it, and the walk is one scan of the workspace.
+- A file saved while a submit or a record runs stays in the list (kept as changed): before, it could drop out of it without a word.
+- A pending new file removed again is gone from the list, not shown as deleted.
+- A deleted folder is listed as its deleted files: a submit sends the ones chosen, not everything under the folder.
+- Waiting for the upload: a status that fails or does not answer is asked again (up to 8 times, 3 minutes each) with sync left on. One network drop no longer ends the submit.
+- `dvcl submit <cl1> <cl2> ... -y`: online once, one commit each in the order given, the offline record once at the end; it stops at the first that fails and says which went in.
+
+## 0.41.0 - 2026-12-21
+
+- Branch delete: `dvcl branch delete <name>`, and right-click a branch in Branches (also: switch to it, merge it into the current one). Refused on the current branch, with a workspace on it or with dvcl changelists made on it. A branch that is not merged is refused (`--force`) or asked again in the window.
+- `dvcl merge <branch> --delete` deletes the branch once merged. A branch named `<parent>-...` merges into `<parent>` by default when that branch exists.
+- Branch names: a workspace can have a naming rule (`.dvcl\branch-rule.txt`: a regular expression, then what it means). A new branch name that breaks it is warned and asked (command line and window).
+- Submit preview (command line): the files of the submit that are locked, and who holds the lock.
+- `tools\job.ps1 <action>` runs one test action without the dev watcher (same results in `_run`).
+
 ## 0.40.0 - 2026-12-21
 
 - Get latest when files you changed were changed on the branch too: you choose, per file, the branch's version or yours (window: a list with all / selected / double-click; command line: `dvcl get` stops and lists them, then `--take-incoming`, `--keep-mine`, or `--keep-mine @list`). Your versions are copied to `.dvcl\get-backup` first, whatever you choose. Before, Diversion stopped with a merge to resolve on its site.
