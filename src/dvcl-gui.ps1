@@ -14,6 +14,7 @@ Add-Type -AssemblyName System.Drawing
 trap { [void][System.Windows.Forms.MessageBox]::Show(($_.Exception.Message + "`r`n`r`n" + $_.InvocationInfo.PositionMessage), 'dvcl - fatal error', 'OK', 'Error'); break }
 . (Join-Path $PSScriptRoot 'DvclCore.ps1')
 . (Join-Path $PSScriptRoot 'DvclDock.ps1')
+if ($SelfCheck -or $Shot) { $script:ShareOff = $true }   # made-up files on screen: no card written
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 # ---------------------------------------------------------------- settings (last repo, window size)
@@ -576,6 +577,213 @@ $lvBr.Add_MouseUp({
     $brRowMenu.Show($lvBr, $e.Location)
 })
 Register-Pad 'branches' 'Branches' $padBranches 'bottom'
+
+# Workspaces: the workspaces of this repository (Diversion's list) with what each dvcl says of its own in
+# the shared folder (DvclCore: Share-*): a row each in its own color, yours first; below, the changelists
+# with pending files of the workspaces shown (All / Mine / Others, or the row selected). Read only.
+$padWs = New-Object System.Windows.Forms.Panel
+$wsBar = New-Object System.Windows.Forms.FlowLayoutPanel; $wsBar.Dock = 'Top'; $wsBar.Height = 30; $wsBar.WrapContents = $false
+$btnWsLoad = New-Object System.Windows.Forms.Button; $btnWsLoad.Text = 'Refresh'; $btnWsLoad.AutoSize = $true; $btnWsLoad.Font = $fontUi
+$btnWsFolder = New-Object System.Windows.Forms.Button; $btnWsFolder.Text = 'Shared folder...'; $btnWsFolder.AutoSize = $true; $btnWsFolder.Font = $fontUi
+$lblWs = New-Object System.Windows.Forms.Label; $lblWs.AutoSize = $true; $lblWs.Font = $fontUi; $lblWs.Margin = New-Object System.Windows.Forms.Padding(8, 8, 4, 0)
+$wsBar.Controls.Add($btnWsLoad)
+# whose changelists the lower list shows (the one shown in bold)
+$script:WsShow = 'All'; $script:WsShowBtns = @{}
+foreach ($wsx in 'All', 'Mine', 'Others') {
+    $wsb = New-Object System.Windows.Forms.Button; $wsb.Text = $wsx; $wsb.Tag = $wsx; $wsb.AutoSize = $true; $wsb.AutoSizeMode = 'GrowAndShrink'; $wsb.Font = $(if ($wsx -eq 'All') { $fontBold } else { $fontUi })
+    $wsb.Margin = New-Object System.Windows.Forms.Padding($(if ($wsx -eq 'All') { 10 } else { 0 }), 3, 0, 3)
+    $wsb.Add_Click({ param($s, $e) Set-WsShow ([string]$s.Tag) }); $script:WsShowBtns[$wsx] = $wsb; $wsBar.Controls.Add($wsb)
+}
+$btnWsFolder.Margin = New-Object System.Windows.Forms.Padding(12, 3, 3, 3)
+$wsBar.Controls.Add($btnWsFolder); $wsBar.Controls.Add($lblWs)
+$lvWs = New-Object System.Windows.Forms.ListView
+$lvWs.View = 'Details'; $lvWs.FullRowSelect = $true; $lvWs.HideSelection = $false; $lvWs.MultiSelect = $false; $lvWs.Dock = 'Fill'; $lvWs.Font = $fontUi
+foreach ($col in @(@('Workspace', 215), @('Position', 95), @('Pending', 215), @('Branch', 80), @('Commit', 105), @('Seen', 80), @('Sync', 45))) { [void]$lvWs.Columns.Add($col[0], $col[1]) }
+$tvWs = New-Object System.Windows.Forms.TreeView
+$tvWs.Dock = 'Fill'; $tvWs.HideSelection = $false; $tvWs.ShowLines = $true; $tvWs.ItemHeight = 20; $tvWs.ImageList = $icons; $tvWs.Font = $fontUi
+$wsSplit = New-Object System.Windows.Forms.SplitContainer; $wsSplit.Orientation = 'Horizontal'; $wsSplit.SplitterDistance = 38; $wsSplit.Dock = 'Fill'
+$wsSplit.Panel1.Controls.Add($lvWs); $wsSplit.Panel2.Controls.Add($tvWs)
+$padWs.Controls.Add($wsSplit); $padWs.Controls.Add($wsBar)
+$script:WsData = $null; $script:WsAt = $null; $script:WsLoading = $false; $script:WsRows = @(); $script:WsCards = @(); $script:WsFilling = $false
+function Ws-DrawColor([string]$hex) { try { return [System.Drawing.ColorTranslator]::FromHtml($hex) } catch { return [System.Drawing.Color]::Gray } }
+# a changelist icon in a workspace's color (made once per color)
+function Ws-IconKey([string]$hex) {
+    $k = 'clws' + $hex
+    if (-not $icons.Images.ContainsKey($k)) { $icons.Images.Add($k, (New-Icon 'cl' '' (Ws-DrawColor $hex))) }
+    return $k
+}
+# this workspace's card, from what the window shows now
+function My-WsCard { Share-Card $script:Pending ([string]$script:Branch) ([string]$script:WsCommit) (-not $script:Offline) }
+function Ws-Compute {
+    $d = $script:WsData
+    $wl = @(); $ids = @{}; $heads = @{}; $lg = @()
+    if ($d) { $wl = @($d.List); if ($d.Ids) { $ids = $d.Ids }; if ($d.Heads) { $heads = $d.Heads }; $lg = @($d.Log) }
+    $script:WsCards = @(Read-ShareCards)
+    $script:WsRows = @(Workspace-Rows $wl $ids $heads $lg (My-WsCard) $script:WsCards ([string]$script:Branch) (Read-WsColors) (Read-WsNotes 'names'))
+}
+function Set-WsInfo {
+    $d = Share-Dir
+    if (-not $d) { $lblWs.Text = 'Not shared: Shared folder... picks a folder synced between your computers (Google Drive, OneDrive, Dropbox, a network share). The same one on each.'; return }
+    if (-not (Share-Ready)) { $lblWs.Text = 'The shared folder is not there now: ' + $d + '  (is its sync running on this computer?)'; return }
+    $n = @($script:WsCards).Count
+    $lblWs.Text = 'Shared folder: ' + $d + '   ' + $n + ' other workspace' + $(if ($n -ne 1) { 's' } else { '' }) + ' there' + $(if ($script:WsLoading) { '   refreshing...' } else { '' })
+}
+function Show-Workspaces {
+    $script:WsFilling = $true
+    try {
+        $sel = ''; if ($lvWs.SelectedItems.Count) { $sel = [string]$lvWs.SelectedItems[0].Tag }
+        $lvWs.BeginUpdate(); $lvWs.Items.Clear()
+        foreach ($r in @($script:WsRows)) {
+            $it = New-Object System.Windows.Forms.ListViewItem(([string][char]0x25A0 + ' ' + (Ws-FullName $r) + $(if ($r.This) { '  (this)' } else { '' })))
+            $it.UseItemStyleForSubItems = $false; $it.ForeColor = Ws-DrawColor $r.Color
+            foreach ($v in @((Ws-PositionText $r), (Ws-PendingText $r), $r.Branch, $r.Commit, (Ws-SeenText $r.At), $r.Sync)) { [void]$it.SubItems.Add([string]$v) }
+            $it.Tag = [string]$r.Id
+            [void]$lvWs.Items.Add($it)
+            if ($sel -and $r.Id -eq $sel) { $it.Selected = $true }
+        }
+        $lvWs.EndUpdate()
+    } finally { $script:WsFilling = $false }
+    Show-WsChangelists; Set-WsInfo
+}
+function Set-WsShow([string]$mode) {
+    $script:WsShow = $mode
+    foreach ($k in @($script:WsShowBtns.Keys)) { $script:WsShowBtns[$k].Font = $(if ($k -eq $mode) { $fontBold } else { $fontUi }) }
+    $script:WsFilling = $true; try { $lvWs.SelectedItems.Clear() } finally { $script:WsFilling = $false }
+    Show-WsChangelists
+}
+function Show-WsChangelists {
+    $pick = ''; if ($lvWs.SelectedItems.Count) { $pick = [string]$lvWs.SelectedItems[0].Tag }
+    $mode = $script:WsShow
+    $tvWs.BeginUpdate(); $tvWs.Nodes.Clear()
+    foreach ($r in @($script:WsRows)) {
+        if ($pick) { if ($r.Id -ne $pick) { continue } }
+        elseif (($mode -eq 'Mine' -and -not $r.This) -or ($mode -eq 'Others' -and $r.This)) { continue }
+        if (-not $r.Card) { continue }
+        $ik = Ws-IconKey $r.Color; $wc = Ws-DrawColor $r.Color
+        $groups = New-Object System.Collections.ArrayList
+        if ($r.Default -gt 0) { [void]$groups.Add(@('default', [int]$r.Default, '', @($r.Card.def.files))) }
+        foreach ($c in @($r.Cls)) { [void]$groups.Add(@(('#' + $c.id + ' ' + $c.name), [int]$c.n, [string]$c.desc, @($c.files))) }
+        foreach ($g in $groups) {
+            $t = [string]$g[0] + '   ' + $g[1] + ' file' + $(if ($g[1] -ne 1) { 's' } else { '' }) + '   ' + $r.Short + $(if ($g[2]) { '   ' + $g[2] } else { '' })
+            $n = New-Object System.Windows.Forms.TreeNode($t)
+            $n.ImageKey = $ik; $n.SelectedImageKey = $ik; $n.ForeColor = $wc
+            $n.Tag = [pscustomobject]@{ Files = @($g[3]); More = ([int]$g[1] - @($g[3]).Count); Filled = $false }
+            $ph = New-Object System.Windows.Forms.TreeNode('...'); $ph.ImageKey = 'none'; $ph.SelectedImageKey = 'none'; [void]$n.Nodes.Add($ph)
+            [void]$tvWs.Nodes.Add($n)
+        }
+    }
+    if ($tvWs.Nodes.Count -eq 0) {
+        $msg = $(if (-not (Share-Dir)) { 'Shared folder... (above): pick a folder synced between your computers to see the changelists of your other workspaces here.' } else { 'No pending files in the workspaces shown.' })
+        $e0 = New-Object System.Windows.Forms.TreeNode($msg); $e0.ImageKey = 'none'; $e0.SelectedImageKey = 'none'; $e0.ForeColor = [System.Drawing.Color]::Gray
+        [void]$tvWs.Nodes.Add($e0)
+    }
+    $tvWs.EndUpdate()
+}
+# a changelist's files, when it is opened
+function Fill-WsNode($n) {
+    $t = $n.Tag
+    if (-not $t -or $t.Filled) { return }
+    $t.Filled = $true
+    $tvWs.BeginUpdate(); $n.Nodes.Clear()
+    foreach ($l in @($t.Files)) {
+        $l = [string]$l; if ($l.Length -lt 3) { continue }
+        $k = 'file-' + $l.Substring(0, 1); if (-not $icons.Images.ContainsKey($k)) { $k = 'file' }
+        $fn = New-Object System.Windows.Forms.TreeNode($l.Substring(2)); $fn.ImageKey = $k; $fn.SelectedImageKey = $k
+        [void]$n.Nodes.Add($fn)
+    }
+    if ($t.More -gt 0) { $mn = New-Object System.Windows.Forms.TreeNode(('... and ' + $t.More + ' more')); $mn.ImageKey = 'none'; $mn.SelectedImageKey = 'none'; [void]$n.Nodes.Add($mn) }
+    $tvWs.EndUpdate()
+}
+$tvWs.Add_BeforeExpand({ param($s, $e) Fill-WsNode $e.Node })
+# The rows again from the cards (files, quick); Diversion asked again in the background when $force or its
+# last answer is older than 5 minutes (2 while the panel shows; without a shared folder only for the panel)
+function Ws-Refresh([bool]$force) {
+    if (-not $script:Root) { return }
+    try { Ws-Compute } catch { Write-Log ('workspaces: ' + $_.Exception.Message) }
+    Show-WsChips
+    $showing = Pad-Showing 'workspaces'
+    if ($showing) { Show-Workspaces }
+    if (-not $force -and ($script:SyncMode -or (-not $showing -and -not (Share-Dir)))) { return }   # SyncMode: self-check, no dv call of its own
+    $age = 999; if ($script:WsAt) { $age = ((Get-Date) - $script:WsAt).TotalMinutes }
+    if ($force -or $age -ge $(if ($showing) { 2 } else { 5 })) { Start-WorkspacesAsync }
+}
+function Start-WorkspacesAsync {
+    if ($script:WsLoading -or -not $script:Root) { return }
+    $script:WsLoading = $true; Set-WsInfo
+    if ($script:SyncMode) {
+        try { $res = & (Join-Path $PSScriptRoot 'dvcl-workspaces.ps1') -Workspace $script:Root } catch { $res = [pscustomobject]@{ Files = @(); Error = $_.Exception.Message } }
+        Apply-Workspaces $res; return
+    }
+    $ps = [powershell]::Create()
+    [void]$ps.AddCommand((Join-Path $PSScriptRoot 'dvcl-workspaces.ps1')).AddParameter('Workspace', $script:Root)
+    $job = [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke(); Args = @('(workspaces)'); Done = 'Apply-Workspaces'; Raw = $true; Quiet = $true; LogLines = $false; Sw = [Diagnostics.Stopwatch]::StartNew(); Busy = $false }
+    [void]$script:Jobs.Add($job); $jobTimer.Start()
+}
+function Apply-Workspaces($r) {
+    $script:WsLoading = $false; $script:WsAt = Get-Date
+    if ($r.Error) { Write-Log ('workspaces: ' + $r.Error) } else { $script:WsData = $r }
+    try { Ws-Compute } catch { Write-Log ('workspaces: ' + $_.Exception.Message) }
+    Show-WsChips
+    if (Pad-Showing 'workspaces') { Show-Workspaces } else { Set-WsInfo }
+}
+function Do-WsFolder {
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'A folder synced between your computers (Google Drive, OneDrive, Dropbox, a network share). dvcl keeps one small file per workspace in it: branch, commit, pending changelists and their files.'
+    $start = Share-Dir
+    if (-not $start) { foreach ($cand in @($env:OneDrive, [System.IO.Path]::Combine([string]$env:USERPROFILE, 'Google Drive'), 'G:\My Drive', [System.IO.Path]::Combine([string]$env:USERPROFILE, 'Dropbox'))) { if ($cand -and (Test-Path -LiteralPath $cand)) { $start = $cand; break } } }
+    if ($start) { $dlg.SelectedPath = $start }
+    if ($dlg.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    Set-ShareDir $dlg.SelectedPath
+    Say ('Shared folder: ' + $dlg.SelectedPath + ' (pick the same one on your other computers)') 'Green'
+    [void](Write-ShareCard $script:Pending)
+    Ws-Refresh $true
+}
+function Do-WsShareOff {
+    $f = Share-File
+    if (-not (Ask-YesNo ('Stop sharing this workspace from this computer?' + $(if ($f) { "`n`nIts last card stays in`n" + $f + "`n(delete it there if you want)." } else { '' })) 'Workspaces')) { return }
+    Set-ShareDir ''
+    Say 'Not shared any more from this computer.' 'Gray'
+    Ws-Refresh $false
+}
+$wsFolderMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miWsPick = New-Object System.Windows.Forms.ToolStripMenuItem('Pick the shared folder...'); $miWsPick.Add_Click({ Do-WsFolder }); [void]$wsFolderMenu.Items.Add($miWsPick)
+$miWsOff = New-Object System.Windows.Forms.ToolStripMenuItem('Stop sharing from this computer'); $miWsOff.Add_Click({ Do-WsShareOff }); [void]$wsFolderMenu.Items.Add($miWsOff)
+$btnWsFolder.Add_Click({ $miWsOff.Enabled = [bool](Share-Dir); try { Theme-Strip $wsFolderMenu } catch {}; $wsFolderMenu.Show($btnWsFolder, (New-Object System.Drawing.Point(0, $btnWsFolder.Height))) })
+# right-click a workspace: its name and its color, kept in the shared folder (the same on all your computers)
+function Do-WsNote([string]$what) {
+    if ($lvWs.SelectedItems.Count -eq 0) { return }
+    $id = [string]$lvWs.SelectedItems[0].Tag
+    $cur = @($script:WsRows | Where-Object { $_.Id -eq $id }); if ($cur.Count -eq 0) { return }
+    switch ($what) {
+        'name' { $nn = Ask-Branch 'Workspace name' ('Name to show for ' + $cur[0].Name + ' on all your computers, for example Laptop:') ([string]$cur[0].Label); if (-not $nn) { return }; Save-WsNote 'names' $id $nn }
+        'color' {
+            $cd = New-Object System.Windows.Forms.ColorDialog; $cd.FullOpen = $true; $cd.Color = Ws-DrawColor $cur[0].Color
+            if ($cd.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            Save-WsNote 'colors' $id ('#{0:X2}{1:X2}{2:X2}' -f $cd.Color.R, $cd.Color.G, $cd.Color.B)
+        }
+        'reset' { Save-WsNote 'names' $id ''; Save-WsNote 'colors' $id '' }
+    }
+    Ws-Refresh $false
+}
+$wsRowMenu = New-Object System.Windows.Forms.ContextMenuStrip
+foreach ($wsm in @(@('Name...', 'name'), @('Color...', 'color'), @('Default name and color', 'reset'))) {
+    $wmi = New-Object System.Windows.Forms.ToolStripMenuItem([string]$wsm[0]); $wmi.Tag = $wsm[1]
+    $wmi.Add_Click({ param($s, $e) Do-WsNote ([string]$s.Tag) }); [void]$wsRowMenu.Items.Add($wmi)
+}
+$lvWs.Add_MouseUp({
+    param($s, $e)
+    if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }
+    $hit = $lvWs.HitTest($e.Location); if (-not $hit.Item) { return }
+    $lvWs.SelectedItems.Clear(); $hit.Item.Selected = $true
+    $on = Share-Ready
+    foreach ($mi in $wsRowMenu.Items) { $mi.Enabled = $on; $mi.ToolTipText = $(if ($on) { 'Kept in the shared folder: the same on all your computers' } else { 'Needs the shared folder (Shared folder...)' }) }
+    try { Theme-Strip $wsRowMenu } catch {}
+    $wsRowMenu.Show($lvWs, $e.Location)
+})
+$btnWsLoad.Add_Click({ Ws-Refresh $true })
+$lvWs.Add_SelectedIndexChanged({ if (-not $script:WsFilling) { Show-WsChangelists } })
+Register-Pad 'workspaces' 'Workspaces' $padWs 'right'
+
 foreach ($id in @($script:Pads.Keys)) { Dock-Pad $id $script:Pads[$id].Home -1 $false }
 
 # Column chooser: right-click a list's column header, tick the columns to show (a hidden one has width 0);
@@ -617,12 +825,48 @@ function Add-ColumnChooser($lv, [string]$key) {
     })
     $lv.ContextMenuStrip = $cm
 }
-Add-ColumnChooser $vSub.List 'submitted'; Add-ColumnChooser $vHist.List 'history'; Add-ColumnChooser $lvBr 'branches'; Add-ColumnChooser $lvGr 'graph'
+Add-ColumnChooser $vSub.List 'submitted'; Add-ColumnChooser $vHist.List 'history'; Add-ColumnChooser $lvBr 'branches'; Add-ColumnChooser $lvGr 'graph'; Add-ColumnChooser $lvWs 'workspaces'
 
 $status = New-Object System.Windows.Forms.StatusStrip
 $statusLbl = New-Object System.Windows.Forms.ToolStripStatusLabel
 $statusLbl.Spring = $true; $statusLbl.TextAlign = 'MiddleLeft'
 [void]$status.Items.Add($statusLbl)
+# Status bar, right of the text: this workspace behind its branch, then the other workspaces in their
+# color (pending files, behind, last seen when not recent). From the Workspaces panel's data; click = the panel.
+$status.ShowItemToolTips = $true
+$sbMine = New-Object System.Windows.Forms.ToolStripStatusLabel; $sbMine.Visible = $false
+$sbMine.Add_Click({ Activate-Pad 'workspaces' }); [void]$status.Items.Add($sbMine)
+$script:SbPeers = @()
+foreach ($wsi in 1..3) { $sl = New-Object System.Windows.Forms.ToolStripStatusLabel; $sl.Visible = $false; $sl.Add_Click({ Activate-Pad 'workspaces' }); [void]$status.Items.Add($sl); $script:SbPeers += $sl }
+function Show-WsChips {
+    $rows = @($script:WsRows)
+    $me = @($rows | Where-Object { $_.This })
+    if ($me.Count -and $null -ne $me[0].Behind -and $me[0].Behind -ne 0) {
+        $sbMine.Text = [string][char]0x25A0 + ' ' + (Ws-PositionText $me[0]); $sbMine.ForeColor = Ws-DrawColor $me[0].Color
+        $sbMine.ToolTipText = 'This workspace is at ' + $me[0].Commit + ', ' + (Ws-PositionText $me[0]) + ' (' + $me[0].Branch + '): Get latest brings the new commits.'
+        $sbMine.Visible = $true
+    } else { $sbMine.Visible = $false; $sbMine.Text = '' }
+    $others = @($rows | Where-Object { -not $_.This -and $_.Known })
+    for ($i = 0; $i -lt $script:SbPeers.Count; $i++) {
+        $l = $script:SbPeers[$i]
+        if ($i -ge $others.Count) { $l.Visible = $false; $l.Text = ''; continue }
+        $r = $others[$i]; $pos = Ws-PositionText $r; $seen = Ws-SeenText $r.At
+        $old = ($r.At -and ([DateTime]::UtcNow - [datetime]$r.At).TotalMinutes -ge 60)
+        $l.Text = [string][char]0x25A0 + ' ' + $r.Short + ': ' + $(if ($r.N -gt 0) { [string]$r.N + ' pending' } else { 'nothing pending' }) + $(if ($pos -and $pos -ne 'up to date') { ', ' + $pos } else { '' }) + $(if ($old) { ' (' + $seen + ')' } else { '' })
+        $l.ForeColor = Ws-DrawColor $r.Color
+        $l.ToolTipText = (Ws-FullName $r) + "`n" + (Ws-PendingText $r) + "`n" + $r.Branch + ' at ' + $r.Commit + $(if ($pos) { ', ' + $pos } else { '' }) + "`nseen " + $seen + $(if ($r.Sync -eq 'off') { ', sync off' } else { '' })
+        $l.Visible = $true
+    }
+}
+# Every minute: this workspace's card (written when it changed, else every 5 minutes), the others read again
+$wsTimer = New-Object System.Windows.Forms.Timer; $wsTimer.Interval = 30000
+$wsTimer.Add_Tick({
+    $wsTimer.Interval = 60000
+    if ($SelfCheck -or $Shot -or -not $script:Root -or -not $script:FirstShown -or $script:OpDepth -gt 0) { return }
+    if (-not $script:ListPartial) { try { [void](Write-ShareCard $script:Pending) } catch {} }
+    try { Ws-Refresh $false } catch { Write-Log ('workspaces: ' + $_.Exception.Message) }
+})
+$wsTimer.Start()
 
 # Docking order: last added docks first (toolbar on top, state bar under it, status bottom, split fills)
 $form.Controls.Add($split)
@@ -819,7 +1063,7 @@ function Build-Tree {
     if ($script:OpDepth -gt 0) { $script:TreeDirty = $true; return }
     $script:BuildCount++
     $bsw = [Diagnostics.Stopwatch]::StartNew()
-    Write-PendingFile $script:Pending; Write-ShelvedFile $script:ShelfMap
+    if (-not $script:ListPartial) { Write-PendingFile $script:Pending }; Write-ShelvedFile $script:ShelfMap
     $tFiles = $bsw.Elapsed.TotalMilliseconds
     # keep what the user selected across rebuilds (refresh, theme, outside changes)
     $keepSel = $null; if ($tv.SelectedNode -and $tv.SelectedNode.Tag) { $t = $tv.SelectedNode.Tag; $keepSel = [string]$t.Type + '|' + $(if ($t.Type -eq 'file') { $t.Item.Path } elseif ($t.Type -eq 'cl') { $t.Name } else { [string]$t.Path + [string]$t.Cl }) }
@@ -1208,8 +1452,8 @@ $jobTimer.Add_Tick({
 
 # While Diversion is still syncing, re-read the status every 4 s until it is done
 $pollTimer = New-Object System.Windows.Forms.Timer
-$pollTimer.Interval = 4000
-$pollTimer.Add_Tick({ $pollTimer.Stop(); Refresh-All })
+$pollTimer.Interval = 4000; $script:PollN = 0; $script:AutoPoll = $false; $script:SideAt = $null
+$pollTimer.Add_Tick({ $pollTimer.Stop(); $script:AutoPoll = $true; Refresh-All })
 
 # ---------------------------------------------------------------- state bar
 $script:Mode = ''
@@ -1319,14 +1563,16 @@ using System; using System.IO; using System.Threading;
 namespace DvclNative {
   public class FolderWatch : IDisposable {
     FileSystemWatcher w; string root; string[] noise; int dirty; public string LastPath = "";
+    readonly System.Collections.Generic.Dictionary<string, bool> seen = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase); bool many;
     public string Path { get { return root; } }
     public FolderWatch(string root, string[] noise) {
       this.root = root; this.noise = noise;
       w = new FileSystemWatcher(root); w.IncludeSubdirectories = true; w.InternalBufferSize = 65536;
       w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size;
-      w.Changed += On; w.Created += On; w.Deleted += On;
+      // a folder's own "changed" only says that something in it did: that file has its own event
+      w.Changed += (s, e) => { if (!Directory.Exists(e.FullPath)) Check(e.FullPath); }; w.Created += On; w.Deleted += On;
       w.Renamed += (s, e) => { Check(e.FullPath); Check(e.OldFullPath); };
-      w.Error += (s, e) => { LastPath = "(too many changes at once)"; Interlocked.Exchange(ref dirty, 1); };
+      w.Error += (s, e) => { lock (seen) { many = true; } LastPath = "(too many changes at once)"; Interlocked.Exchange(ref dirty, 1); };
       w.EnableRaisingEvents = true;
     }
     void On(object s, FileSystemEventArgs e) { Check(e.FullPath); }
@@ -1338,9 +1584,12 @@ namespace DvclNative {
     void Check(string full) {
       string rel = full.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? full.Substring(root.Length) : full;
       if (IsNoise(rel, noise)) return;
+      lock (seen) { if (seen.Count < 40) seen[rel.Replace('\\', '/').TrimStart('/')] = true; else many = true; }
       LastPath = rel; Interlocked.Exchange(ref dirty, 1);
     }
     public bool Take() { return Interlocked.Exchange(ref dirty, 0) == 1; }
+    // the paths changed since the last call; null = more than 40
+    public string[] TakePaths() { lock (seen) { string[] r = null; if (!many) { r = new string[seen.Count]; seen.Keys.CopyTo(r, 0); } seen.Clear(); many = false; return r; } }
     public void Dispose() { try { w.EnableRaisingEvents = false; w.Dispose(); } catch { } }
   }
 }
@@ -1350,9 +1599,22 @@ function Fs-Noise([string]$rel) {
     foreach ($d in $script:FsNoise) { if ($r.Contains($d)) { return $true } }
     return $false
 }
+# Files the ignore rules hide change nothing in the list (logs written all day): no refresh for them.
+# $paths: FolderWatch.TakePaths ($null = too many to look at: refresh)
+$script:FsRules = $null; $script:FsHidden = @{}
+function Fs-Matters($paths) {
+    if ($null -eq $paths) { return $true }
+    if ($null -eq $script:FsRules -or @(@($paths) | Where-Object { $_ -match '(^|/)\.(dv|git)ignore$' }).Count) { $script:FsRules = Read-Ignore; $script:FsHidden = @{} }
+    foreach ($p in @($paths)) {
+        $p = [string]$p; if (-not $p) { continue }
+        if (-not $script:FsHidden.ContainsKey($p)) { if ($script:FsHidden.Count -gt 2000) { $script:FsHidden = @{} }; $script:FsHidden[$p] = [bool](Test-Ignored $p '' $false $script:FsRules) }
+        if (-not $script:FsHidden[$p]) { $script:FsWhat = $p; return $true }
+    }
+    return $false
+}
 function Stop-FsWatch { if ($script:FsWatch) { try { $script:FsWatch.Dispose() } catch {}; $script:FsWatch = $null } }
 function Start-FsWatch {
-    Stop-FsWatch
+    Stop-FsWatch; $script:FsRules = $null; $script:FsHidden = @{}
     if (-not $script:Root -or -not (Test-Path -LiteralPath $script:Root)) { return }
     if (-not (Ensure-Native 'DvclNative.FolderWatch' 'dvclwatch' $script:FsSource)) { Write-Log 'folder watcher not available: refresh by hand'; return }
     try {
@@ -1370,7 +1632,9 @@ $safeTimer.Add_Tick({
     if ($oth -and $script:OpDepth -eq 0) {
         $since = ''; try { $since = ' since ' + ([datetime]$oth.since).ToString('HH:mm') } catch {}
         $t = 'Another dvcl is online: ' + $oth.what + $since + '. Its upload goes on; it pauses sync when done.'
-        if ($modeDesc.Text -ne $t) { $modeDesc.Text = $t; Write-Log ('shown: ' + $t) }
+        if ($script:OtherText -ne $t) { $script:OtherText = $t; Write-Log ('shown: ' + $t) }
+        if ($script:UploadText) { $t += '  ' + $script:UploadText }
+        if ($modeDesc.Text -ne $t) { $modeDesc.Text = $t }
         $script:OtherShown = $true
     } elseif ($script:OtherShown -and $script:OpDepth -eq 0) { $script:OtherShown = $false; Set-Mode $script:Mode '' }
     if ($script:OpDepth -gt 0 -or $script:BusyDepth -gt 0 -or $script:WentOnline) { return }
@@ -1387,7 +1651,7 @@ $fsTimer.Add_Tick({
     $w = $script:FsWatch; if (-not $w) { return }
     if ($w.Take()) {
         # an action writes files itself and refreshes when done
-        if ($script:OpDepth -eq 0) { $script:FsDirty = $true; $script:FsLast = Get-Date; $script:FsWhat = $w.LastPath }
+        if ($script:OpDepth -eq 0) { $script:FsWhat = $w.LastPath; if (Fs-Matters $w.TakePaths()) { $script:FsDirty = $true; $script:FsLast = Get-Date } }
     }
     if (-not $script:FsDirty -or -not $form.Visible) { return }
     $now = Get-Date
@@ -1401,7 +1665,8 @@ $fsTimer.Add_Tick({
 # Reads the status now and waits until Diversion has synced everything (before submit / shelve / revert)
 function Refresh-Now {
     $script:okNow = $false
-    Run-Busy { Load-Db; Apply-Status (Invoke-Dv (Status-Args $true) $true); $script:okNow = $true } 'Uploading'
+    # before an action: only what Diversion lists counts
+    Run-Busy { Load-Db; $script:WholeList = $true; try { Apply-Status (Invoke-Dv (Status-Args $true) $true) } finally { $script:WholeList = $false }; $script:okNow = $true } 'Uploading'
     return $script:okNow
 }
 
@@ -1420,8 +1685,9 @@ function Apply-Status($r) {
         # Diversion not answering (app closed, no network): work offline from the folder scan
         & $script:OnSay ('ERROR: ' + $_.Exception.Message) 'Red'
         $unreachable = $true
-        $st = [pscustomobject]@{ Files = @(); Branch = ''; Commit = ''; Paused = $true; Syncing = $false }
+        $st = [pscustomobject]@{ Files = @(); Branch = ''; Commit = ''; Paused = $true; Syncing = $false; Upload = '' }
     }
+    $script:ListOld = $false; $script:ListPartial = $false
     $script:Offline = [bool]$st.Paused -or (Test-OfflineFlag)
     if ($script:Offline) {
         # folder scan in the background (seconds on big projects), then the same display path
@@ -1436,6 +1702,12 @@ function Apply-Status($r) {
         # online without dvcl's offline flag: a leftover baseline is stale
         $bl = Dvcl-File 'baseline.tsv'; if (Test-Path -LiteralPath $bl) { Remove-Item -LiteralPath $bl -Force }
     }
+    elseif (-not $script:WholeList) {
+        # still syncing: Diversion lists nothing (or a part) until it is done; the list from before stays on screen
+        $was = @(); if ($script:PendingRoot -eq $script:Root) { $was = @($script:Pending) }; if ($was.Count -eq 0) { $was = @(Read-PendingFile) }
+        $script:ListOld = ($was.Count -gt @($st.Files).Count); $script:ListPartial = -not $script:ListOld
+        $st.Files = Keep-List $st.Files $was $true
+    }
     Show-Pending $st $unreachable
 }
 
@@ -1449,6 +1721,9 @@ function Apply-Scan($res) {
 }
 
 function Show-Pending($st, [bool]$unreachable) {
+    # shelves and the branch's head: asked at each refresh of yours, else (file changes, syncing) every 2 minutes
+    $side = (-not $script:QuietRefresh -and -not $script:AutoPoll) -or $st.Commit -ne $script:WsCommit -or -not $script:SideAt -or ((Get-Date) - $script:SideAt).TotalMinutes -ge 2
+    $script:AutoPoll = $false; $script:PendingRoot = $script:Root
     Load-Shelves
     $script:Pending = $st.Files
     $script:Paused = $script:Offline
@@ -1466,12 +1741,12 @@ function Show-Pending($st, [bool]$unreachable) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     if (-not $same) { Build-Tree; Write-Timing ('build-pending-tree (' + $st.Files.Count + ' files)') $sw.Elapsed.TotalMilliseconds }
     # Diversion shelves: listed online in the background (no lock), cached for offline
-    if (-not $script:Offline -and -not $unreachable) { if ($script:OpDepth -gt 0) { $script:OpLater['shelf'] = $true } else { Start-DvAsync @('shelf') 'Apply-DvShelves' $true $true '' } }
+    if ($side -and -not $script:Offline -and -not $unreachable) { $script:SideAt = Get-Date; if ($script:OpDepth -gt 0) { $script:OpLater['shelf'] = $true } else { Start-DvAsync @('shelf') 'Apply-DvShelves' $true $true '' } }
     $note = ''; if ($script:BaselineFresh) { $note = '  (tracking from now)' }
     if ($script:Offline) { $rn = Record-Note $st.Commit; if ($rn) { $note += '  ' + $rn.Substring(0, $rn.IndexOf(':')) + ': Tools > Refresh offline record' } }
     if ($unreachable) { Set-Mode 'down' '' }
     elseif ($script:Offline) { Set-Mode 'offline' ($script:ModeText['offline'] + $note) }
-    elseif ($st.Syncing) { Set-Mode 'online' 'Syncing...' }
+    elseif ($st.Syncing) { Set-Mode 'online' ('Syncing...' + $(if ($st.Upload) { '  ' + $st.Upload } else { '' })) }
     else { Set-Mode 'online' '' }
     Set-BranchInfo
     if (-not $same) { $script:LocalBuilt = $false; $script:DepotBuilt = $false; Show-Tab }
@@ -1479,11 +1754,13 @@ function Show-Pending($st, [bool]$unreachable) {
     $sync = 'sync on'
     if ($st.Syncing) { $sync = 'sync on - Diversion still syncing, list updates by itself' }
     if ($script:Offline) { $sync = 'OFFLINE' }
-    $statusLbl.Text = $script:Root + $(if (Ws-Name) { '  (' + (Ws-Name) + ')' } else { '' }) + '    ' + $st.Files.Count + ' pending    dvcl ' + (Get-LocalVersion)
+    $script:UploadText = [string]$st.Upload
+    $statusLbl.Text = $script:Root + $(if (Ws-Name) { '  (' + (Ws-Name) + ')' } else { '' }) + '    ' + $st.Files.Count + ' pending' + $(if ($script:ListOld) { ' (as before: Diversion is still syncing)' } else { '' }) + '    dvcl ' + (Get-LocalVersion)
     $form.Text = 'dvcl ' + $(if ($script:Branch) { '[' + $script:Branch + '] ' } else { '' }) + '- ' + (Split-Path -Leaf $script:Root) + '   (experimental)'
     if (-not $script:FirstShown) { $script:FirstShown = $true; Write-Timing 'script-start-to-pending-list' $script:Clock.Elapsed.TotalMilliseconds }
-    if ($st.Syncing -and -not $script:Paused -and -not $script:SyncMode -and $script:OpDepth -eq 0) { $pollTimer.Start() }
-    if ($st.Branch -and -not $script:Offline) { if ($script:OpDepth -gt 0) { $script:OpLater['head'] = $st.Branch } else { Start-DvAsync @('show', $st.Branch) 'Apply-Head' $true $true } }
+    # still syncing: asked again after 4 s, then less and less often (30 s at most)
+    if ($st.Syncing -and -not $script:Paused -and -not $script:SyncMode -and $script:OpDepth -eq 0) { $script:PollN++; $pollTimer.Interval = [Math]::Min(30000, 2000 + 2000 * $script:PollN); $pollTimer.Start() } else { $script:PollN = 0 }
+    if ($side -and $st.Branch -and -not $script:Offline) { if ($script:OpDepth -gt 0) { $script:OpLater['head'] = $st.Branch } else { Start-DvAsync @('show', $st.Branch) 'Apply-Head' $true $true } }
     Views-Refresh
     Start-BranchesAsync ($script:BrAt -and $script:BrFor -ne [string]$script:Branch -and (Pad-Showing 'branches'))
     if ($script:RefreshAgain) { $script:RefreshAgain = $false; Refresh-All }
@@ -2513,8 +2790,8 @@ $script:DrawTreeNode = {
     $fc = $e.Node.ForeColor; if ($fc.IsEmpty) { $fc = $script:Pal.Fore }
     [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.Node.Text, $fnt, $e.Bounds, $fc, [System.Windows.Forms.TextFormatFlags]'Left, VerticalCenter, NoPrefix, SingleLine')
 }
-foreach ($t0 in @($tvLocal, $tvDepot)) { $t0.Add_DrawNode($script:DrawTreeNode) }
-foreach ($t0 in @($tv, $tvLocal, $tvDepot)) { $t0.Add_LostFocus({ param($s, $e) $s.Invalidate() }); $t0.Add_GotFocus({ param($s, $e) $s.Invalidate() }) }
+foreach ($t0 in @($tvLocal, $tvDepot, $tvWs)) { $t0.Add_DrawNode($script:DrawTreeNode) }
+foreach ($t0 in @($tv, $tvLocal, $tvDepot, $tvWs)) { $t0.Add_LostFocus({ param($s, $e) $s.Invalidate() }); $t0.Add_GotFocus({ param($s, $e) $s.Invalidate() }) }
 $tvLocal.Add_AfterSelect({ param($s, $e) $barLocal.Box.Text = Node-Display $e.Node; if ($e.Node.Tag) { History-Follow (Node-Rel $e.Node) } })
 $tvDepot.Add_AfterSelect({ param($s, $e) $barDepot.Box.Text = Node-Display $e.Node; if ($e.Node.Tag) { History-Follow (Node-Rel $e.Node) } })
 $tv.Add_AfterSelect({ param($s, $e) if ($e.Node.Tag -and $e.Node.Tag.Type -in 'file', 'stale', 'shelffile') { $r = Selected-Rel; if (-not $r -and $e.Node.Tag.Path) { $r = $e.Node.Tag.Path }; History-Follow $r } })
@@ -2625,6 +2902,14 @@ $tvLocal.Add_NodeMouseClick($treeMenu)
 $tvDepot.Add_NodeMouseClick($treeMenu)
 
 # ---------------------------------------------------------------- update / bug report (GitHub)
+# git status --porcelain lines -> the changed files (git's warnings on the way left out)
+function Update-LocalChanges([string[]]$lines) { @(@($lines) | Where-Object { [string]$_ -match '^[ MADRCUT?]{2} \S' }) }
+# git in dvcl's own folder. Its messages on stderr ("From https://..." at each pull) are not errors: the exit code is
+function Run-Git([string[]]$a) {
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $o = @(& git -C $script:ToolDir @a 2>&1 | ForEach-Object { "$_" }); $c = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+    return [pscustomobject]@{ Code = $c; Lines = $o }
+}
 function Do-Update {
     if (Op-Busy) { return }
     $script:Restart = $false
@@ -2634,12 +2919,25 @@ function Do-Update {
         $wc.Headers['User-Agent'] = 'dvcl'
         $remote = $wc.DownloadString('https://raw.githubusercontent.com/' + $script:GhRepo + '/main/VERSION').Trim()
         $local = Get-LocalVersion
-        if ([version]$remote -le [version]$local) { [void][System.Windows.Forms.MessageBox]::Show($form, ('dvcl ' + $local + ' is up to date.'), 'Update'); return }
+        if ([version]$remote -le [version]$local) {
+            # updated outside this window: it still runs the older version
+            if ([version]$local -gt [version]$script:RunVersion) { $script:Restart = Ask-YesNo ('dvcl ' + $local + ' is on disk, this window still runs ' + $script:RunVersion + '. Restart it now?') 'Update'; return }
+            [void][System.Windows.Forms.MessageBox]::Show($form, ('dvcl ' + $local + ' is up to date.'), 'Update'); return
+        }
         if (-not (Ask-YesNo ('Update dvcl ' + $local + ' to ' + $remote + '?') 'Update')) { return }
         $git = Get-Command git -ErrorAction SilentlyContinue
         if ($git -and (Test-Path -LiteralPath (Join-Path $script:ToolDir '.git'))) {
-            $o = @(& git -C $script:ToolDir pull --ff-only 2>&1 | ForEach-Object { "$_" })
-            if ($LASTEXITCODE -ne 0) { Fail ('git pull failed: ' + ($o -join ' ')) }
+            # changes in dvcl's own folder stop a git pull: listed, and set aside (git stash, kept) if you say so
+            $ch = @(Update-LocalChanges (Run-Git @('status', '--porcelain')).Lines)
+            if ($ch.Count) {
+                $more = $(if ($ch.Count -gt 8) { "`n... and " + ($ch.Count - 8) + ' more' } else { '' })
+                if (-not (Ask-YesNo ("dvcl's own folder has local changes, an update cannot go over them:`n`n" + (@($ch | Select-Object -First 8) -join "`n") + $more + "`n`nSet them aside and update? (git stash: nothing lost, git stash pop brings them back)") 'Update')) { return }
+                $g = Run-Git @('stash', 'push', '-u', '-m', ('dvcl update ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ': local changes set aside'))
+                if ($g.Code -ne 0) { Fail ('git stash failed: ' + ($g.Lines -join ' ')) }
+                & $script:OnSay ('Local changes of the dvcl folder set aside: git -C "' + $script:ToolDir + '" stash list') 'Gray'
+            }
+            $g = Run-Git @('pull', '--ff-only')
+            if ($g.Code -ne 0) { Fail ('git pull failed: ' + ($g.Lines -join ' ')) }
         } else {
             $zip = Join-Path $env:TEMP 'dvcl-update.zip'
             $x = Join-Path $env:TEMP ('dvcl-update-' + [guid]::NewGuid().ToString('N'))
@@ -2834,7 +3132,7 @@ function Apply-Theme([bool]$dark, [bool]$rebuild = $true) {
     foreach ($m in @($menu, $menuL, $trayMenu, $script:TabMenu, $script:ViewMenu)) { if ($m) { Theme-Strip $m } }
     $btnTheme.Text = $(if ($dark) { 'Light' } else { 'Dark' })
     if ($script:Mode) { Set-Mode $script:Mode $modeDesc.Text }
-    Set-BranchInfo
+    Set-BranchInfo; Show-WsChips
     if ($rebuild -and $script:Root) { Build-Tree; $script:LocalBuilt = $false; $script:DepotBuilt = $false; Show-Tab }
     Save-Settings
 }
@@ -3222,6 +3520,17 @@ function Take-Shot([string]$png) {
     $first = @($script:Pending | Where-Object { (Kind-Letter $_.Kind) -eq 'M' } | Sort-Object { ($_.Path -split '/').Count }, { $_.Path.Length }) | Select-Object -First 1
     if ($first) { Navigate-Tree 'local' $first.Path $true; Navigate-Tree 'depot' $first.Path $true }
     $tv.Focus(); if ($first) { foreach ($cn in $tv.Nodes) { foreach ($fn in $cn.Nodes) { if ($fn.Tag.Type -eq 'file' -and $fn.Tag.Item.Path -eq $first.Path) { $tv.SelectedNode = $fn } } } }
+    # workspaces: this one and a made-up laptop (status bar; the panel in front when DVCL_SHOT_PAD asks for it)
+    $script:WsLoading = $true   # made up: Diversion is not asked
+    if ($env:DVCL_SHOT_PAD) { Activate-Pad $env:DVCL_SHOT_PAD }
+    $lap = [pscustomobject]@{ v = 1; ws = 'Town @ LAPTOP'; wsId = 'dv.ws.2'; branch = 'main'; commit = 'dv.commit.9'; sync = 'off'; n = 4; at = [DateTime]::UtcNow.AddMinutes(-12).ToString('o')
+        def = [pscustomobject]@{ n = 1; files = @('M MyGame/Config/DefaultEngine.ini') }
+        cls = @([pscustomobject]@{ id = 7; name = 'market_props'; desc = 'market square props'; branch = 'main'; n = 3; files = @('A MyGame/Content/Props/Stall/SM_Stall.uasset', 'A MyGame/Content/Props/Stall/T_Stall_BC.uasset', 'M MyGame/Content/Maps/Town/Town.umap') }) }
+    $two = @([pscustomobject]@{ Name = 'Town @ STUDIO'; Id = 'dv.ws.1'; BranchId = 'dv.branch.1' }, [pscustomobject]@{ Name = 'Town @ LAPTOP'; Id = 'dv.ws.2'; BranchId = 'dv.branch.1' })
+    $script:WsRows = @(Workspace-Rows $two @{ 'dv.branch.1' = 'main' } @{} $vHist.Commits (Share-Card $script:Pending 'main' 'dv.commit.12' $false) @($lap) 'main' @{} @{ 'dv.ws.2' = 'Laptop' })
+    Show-Workspaces; Show-WsChips
+    $lblWs.Text = 'Shared folder: D:\Sync\dvcl   1 other workspace there'
+    foreach ($wn in $tvWs.Nodes) { if ($wn.Text -like '#7*') { $wn.Expand() } }
     $logBox.Clear()
     for ($i = 0; $i -lt 5; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
     $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
@@ -3243,7 +3552,7 @@ function Run-GuiSelfCheck {
         C 'version file' ((Get-LocalVersion) -ne '0.0.0') (Get-LocalVersion)
         C 'layout: default zones: Local | Depot | Changelists, Log below' ($trees.Panel1.Contains($tvLocal) -and $trees.Panel2.Contains($tvDepot) -and $main.Panel2.Contains($tv) -and $split.Panel2.Contains($logBox) -and $trees.Panel1.Width -gt 80 -and $trees.Panel2.Width -gt 80 -and $main.Panel2.Width -gt 100) ("" + $trees.Panel1.Width + ' / ' + $trees.Panel2.Width + ' / ' + $main.Panel2.Width)
         $n = 0; foreach ($z in @($script:Zones.Values)) { $n += $z.Pads.Count }
-        C 'dock: 7 panels (Branches too), each in exactly one zone' ($script:Pads.Count -eq 7 -and $n -eq 7 -and @($script:Pads.Values | Where-Object { -not $_.Zone }).Count -eq 0) ([string]$n)
+        C 'dock: 8 panels (Branches and Workspaces too), each in exactly one zone' ($script:Pads.Count -eq 8 -and $n -eq 8 -and @($script:Pads.Values | Where-Object { -not $_.Zone }).Count -eq 0) ([string]$n)
         $tb = [System.Drawing.Color]::White
         C 'branch: no tint on main, a soft one per job branch (same name, same color)' ((Branch-Tint 'main' $tb $false).ToArgb() -eq $tb.ToArgb() -and (Branch-Tint 'rural' $tb $false).ToArgb() -ne $tb.ToArgb() -and (Branch-Tint 'rural' $tb $false).ToArgb() -eq (Branch-Tint 'Rural' $tb $false).ToArgb() -and (Branch-Tint 'rural' $tb $false).R -gt 200)
         Set-ColShown $lvGr 'graph' 4 $false; $hc = ($lvGr.Columns[4].Width -eq 0 -and @($script:HiddenCols['graph']) -contains 4); Set-ColShown $lvGr 'graph' 4 $true
@@ -3253,6 +3562,25 @@ function Run-GuiSelfCheck {
         $script:BrCacheTried = $false; $script:BrRows = @(); Show-BranchesCache
         C 'branches: last list kept and shown again at start (cache), workspaces column filled' (@($script:BrRows).Count -eq 1 -and [string]$script:BrRows[0].Workspaces -eq 'Town @ PC1 (this)' -and $lvBr.Items.Count -eq 1 -and $lblBr.Text -like '*Updated*')
         $script:BrRows = $brKeep; $script:BrAt = $brAtKeep
+        # ---- Workspaces panel, status bar: made-up cards of two workspaces (put back after)
+        $wsKeep = @($script:WsRows); $wsShow = $script:WsShow
+        $fm = [ordered]@{ v = 1; ws = 'Town @ PC1'; wsId = 'dv.ws.a1'; branch = 'main'; commit = 'dv.commit.9'; sync = 'off'; n = 2; def = [ordered]@{ n = 1; files = @('M Game/A.uasset') }; cls = @([ordered]@{ id = 3; name = 'roof'; desc = 'roof tiles'; branch = 'main'; n = 1; files = @('A Game/B.uasset') }); at = '' }
+        $fo = [pscustomobject]@{ v = 1; ws = 'Town @ PC2'; wsId = 'dv.ws.b2'; branch = 'main'; commit = 'dv.commit.7'; sync = 'on'; n = 3; def = [pscustomobject]@{ n = 3; files = @('M Game/C.uasset', 'M Game/D.uasset', 'D Game/E.uasset') }; cls = @(); at = [DateTime]::UtcNow.AddMinutes(-90).ToString('o') }
+        $fw = @([pscustomobject]@{ Name = 'Town @ PC1'; Id = 'dv.ws.a1'; BranchId = 'dv.branch.1' }, [pscustomobject]@{ Name = 'Town @ PC2'; Id = 'dv.ws.b2'; BranchId = 'dv.branch.1' })
+        $script:WsRows = @(Workspace-Rows $fw @{ 'dv.branch.1' = 'main' } @{} @(Parse-Log @('commit dv.commit.9', 'commit dv.commit.8', 'commit dv.commit.7')) $fm @($fo) 'main' @{} @{})
+        Set-WsShow 'All'; Show-Workspaces; $nAll = $tvWs.Nodes.Count
+        Set-WsShow 'Others'; $nOth = $tvWs.Nodes.Count; Fill-WsNode $tvWs.Nodes[0]; $nOthF = $tvWs.Nodes[0].Nodes.Count
+        Set-WsShow 'Mine'; $nMine = $tvWs.Nodes.Count
+        C 'workspaces: a row each in its color (this one first), commits behind, pending per changelist; All / Others / Mine below' ($lvWs.Items.Count -eq 2 -and $lvWs.Items[0].Text -like '*Town @ PC1*(this)*' -and $lvWs.Items[0].SubItems[1].Text -eq 'up to date' -and $lvWs.Items[0].SubItems[2].Text -eq '2 files: default 1, #3 1' -and $lvWs.Items[1].SubItems[1].Text -eq '2 behind' -and $lvWs.Items[1].SubItems[2].Text -eq '3 files: default 3' -and $nAll -eq 3 -and $nOth -eq 1 -and $nOthF -eq 3 -and $nMine -eq 2 -and $lvWs.Items[0].ForeColor.ToArgb() -ne $lvWs.Items[1].ForeColor.ToArgb()) ('rows ' + $lvWs.Items.Count + ' all ' + $nAll + ' others ' + $nOth + '/' + $nOthF + ' mine ' + $nMine)
+        Show-WsChips
+        C 'workspaces: status bar has the other workspace in its color (pending, behind, last seen)' ($script:SbPeers[0].Text -like '* PC2: 3 pending, 2 behind (1 h ago)' -and $script:SbPeers[0].ForeColor.ToArgb() -eq $lvWs.Items[1].ForeColor.ToArgb() -and $script:SbPeers[1].Text -eq '' -and $sbMine.Text -eq '') ([string]$script:SbPeers[0].Text)
+        $script:WsRows = $wsKeep; Set-WsShow $wsShow; Show-Workspaces; Show-WsChips
+        C 'update: local changes of dvcl''s own folder found (git status lines), a warning left out' (@(Update-LocalChanges @(' M src/a.ps1', '?? tools/b.ps1', 'warning: LF will be replaced by CRLF')).Count -eq 2)
+        $frK = $script:FsRules; $fhK = $script:FsHidden; $script:FsRules = @((New-IgnoreRule '*.log' $false $false $false ''), (New-IgnoreRule 'Saved' $true $false $false '')); $script:FsHidden = @{}
+        C 'up to date by itself: files the ignore rules hide do not refresh the list, any other does' (-not (Fs-Matters @('Game/tools/run.log', 'Game/Saved/x.bin')) -and (Fs-Matters @('Game/tools/run.log', 'Game/Content/A.uasset')) -and (Fs-Matters $null) -and -not (Fs-Matters @()))
+        $script:FsRules = $frK; $script:FsHidden = $fhK
+        $rg = $null; if (Get-Command git -ErrorAction SilentlyContinue) { try { $rg = Run-Git @('rev-parse', '--verify', 'no-such-name') } catch { $rg = [pscustomobject]@{ Code = 0; Lines = @([string]$_) } } }
+        C 'update: what git writes on stderr is not taken for an error, its exit code is' ($null -eq $rg -or ($rg.Code -ne 0 -and @($rg.Lines).Count -ge 1)) ($(if ($rg) { [string]$rg.Code + ' ' + ($rg.Lines -join ' ') } else { '' }))
         if ($brBak) { [System.IO.File]::WriteAllBytes($brCf, $brBak) } else { Remove-Item -LiteralPath $brCf -ErrorAction SilentlyContinue }
         # file state: icons with marks, C = in a changelist with no change, hover card
         $oKeep = $script:OwnIdx; $lKeep = $script:LockIdx; $iKeep = $script:IncomingIdx
@@ -3280,7 +3608,7 @@ function Run-GuiSelfCheck {
         $want = @{ 'on' = 'CONNECT'; 'off' = 'DISCONNECT'; 'retry' = 'RETRY'; '' = $script:ModeShown }[[string]$modeLbl.Tag]
         C 'state bar: grey section, connection icon, hover shows what a click does' ($modeBar.BackColor.ToArgb() -eq $script:Pal.Bar.ToArgb() -and $script:ModeImage -and $hv -eq $want -and $modeLbl.Text -eq $script:ModeShown -and $script:ChipBranch -eq $script:Branch -and $chipBox.Width -gt 34) ($hv + ' / ' + $modeLbl.Text + ' / tag ' + [string]$modeLbl.Tag)
         C 'branch: shown in the title (taskbar) and the Branch menu' (($script:Branch -eq '' -or ($form.Text -like ('dvcl `[' + $script:Branch + '`]*') -and $ddBranch.Text -eq ('Branch: ' + $script:Branch)))) ($form.Text + ' | ' + $ddBranch.Text)
-        Dock-Pad 'pending' 'bottom'; Dock-Pad 'submitted' 'bottom'; [System.Windows.Forms.Application]::DoEvents()
+        Dock-Pad 'pending' 'bottom'; Dock-Pad 'submitted' 'bottom'; Dock-Pad 'workspaces' 'bottom'; [System.Windows.Forms.Application]::DoEvents()
         $f1 = $split.Panel2.Contains($tv) -and $main.Panel2Collapsed
         Apply-Layout $null
         C 'dock: moved panels fold their empty zone; reset puts them back' ($f1 -and $main.Panel2.Contains($tv) -and -not $main.Panel2Collapsed -and (Zone-Of 'submitted').Name -eq 'right')
@@ -3294,7 +3622,7 @@ function Run-GuiSelfCheck {
         $zd = Zone-Of 'depot'
         C 'dock: layout saved and restored (zones, own window with 2 tabs)' ((Zone-Of 'log').Name -eq 'left' -and $zd.Form -and $zd.Pads.Count -eq 2 -and (Zone-Of 'history') -eq $zd) ("" + (Zone-Of 'log').Name + ' / ' + $zd.Name)
         Apply-Layout $null
-        C 'dock: tabs styled, menus ready' ($script:Zones.right.Strip.Controls.Count -eq 2 -and $script:TabMenu -and $script:ViewMenu)
+        C 'dock: tabs styled, menus ready' ($script:Zones.right.Strip.Controls.Count -eq 3 -and $script:TabMenu -and $script:ViewMenu)
         # Submitted / History: real dv answers (INFO only: depends on Diversion being reachable)
         Load-Commits 'submitted' $true
         [void]$r.Add('INFO  submitted: ' + $vSub.Info.Text)

@@ -65,6 +65,26 @@ window, "command line" is `dvcl ...`. Planned items are at the end.
 | A new branch name breaks the workspace's rule | Warned and asked. The rule is `.dvcl\branch-rule.txt`: a regular expression, then what it means. No file, no rule. |
 | Deleting a branch | Refused on the current branch, with a workspace on it, or with dvcl changelists made on it. Not merged: refused (`--force` on the command line), or asked again in the window. Window: right-click the branch in Branches. |
 
+## Your other workspaces
+
+| Situation | What dvcl does |
+|---|---|
+| You want to see what another of your computers has pending | Workspaces panel (or `dvcl workspaces`): its changelists with pending files, read only. It needs a folder synced between your computers, picked once on each (Shared folder..., or `dvcl share <folder>`). Without it you see the other workspaces' name and branch only. |
+| Is a workspace behind? | Workspaces and the status bar say how many commits each is behind its branch. Yours: Get latest brings them. |
+| Did the other computer submit everything? | Its row says "nothing pending", or its pending files per changelist. |
+| "Town @ PC-4711" says little | Right-click its row: Name... and Color..., kept in the shared folder, the same on all your computers. |
+| The other computer is off, or its dvcl is closed | Its row says when it was last seen, with what it had pending then. |
+| The shared folder is not there (sync stopped, network share off) | Said in the panel; dvcl works as before and tries again after 5 minutes. |
+| It is syncing right now | Its row keeps the last whole list; "nothing pending" is only said when that is so. |
+| You stop sharing | `dvcl share off`, or Shared folder... > Stop sharing. The last file stays in the folder until you delete it. |
+
+## Updating dvcl
+
+| Situation | What dvcl does |
+|---|---|
+| dvcl's own folder has local changes | Update lists them and offers to set them aside (git stash: `git stash pop` brings them back), then updates. |
+| dvcl was updated outside the window | Update says so and offers to restart the window. |
+
 ## Planned
 
 - Open Diversion merges shown in the state bar.

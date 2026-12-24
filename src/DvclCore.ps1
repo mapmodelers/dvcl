@@ -34,6 +34,7 @@ function Find-DvRoot([string]$start) {
 
 function Set-DvRoot([string]$root) {
     $script:Root = $root.TrimEnd('\')
+    $script:WsId = $null; $script:RepoName = $null; $script:ShareSig = ''; $script:ShareAt = $null; $script:LastCommit = ''   # another workspace: its own card
     $dir = Join-Path $script:Root '.dvcl'
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
     $script:Db  = Join-Path $dir 'changelists.json'
@@ -100,17 +101,30 @@ function Invoke-Pumped([string]$exe, [string[]]$a, [string]$cwd, [int]$timeoutSe
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     try { $psi.StandardOutputEncoding = [Console]::OutputEncoding; $psi.StandardErrorEncoding = [Console]::OutputEncoding } catch {}
     $p = [System.Diagnostics.Process]::Start($psi)
-    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-    $beat = [Diagnostics.Stopwatch]::StartNew(); $tw = [Diagnostics.Stopwatch]::StartNew(); $late = $false
-    while (-not $p.WaitForExit(25)) {
+    # both outputs are read as they come. When dv has ended they end too, unless a program it started (the
+    # Diversion agent) keeps them open: 2 s without anything new is the end then
+    $rd = @(foreach ($sr in @($p.StandardOutput, $p.StandardError)) { $cb = New-Object 'char[]' 65536; [pscustomobject]@{ S = $sr; B = $cb; T = $sr.ReadAsync($cb, 0, 65536); Text = (New-Object System.Text.StringBuilder); End = $false } })
+    $beat = [Diagnostics.Stopwatch]::StartNew(); $tw = [Diagnostics.Stopwatch]::StartNew(); $late = $false; $idle = [Diagnostics.Stopwatch]::StartNew(); $gone = New-Object System.Diagnostics.Stopwatch
+    while ($true) {
+        foreach ($r in $rd) {
+            while (-not $r.End -and $r.T.IsCompleted) {
+                $n = 0; try { $n = $r.T.Result } catch {}
+                if ($n -le 0) { $r.End = $true } else { [void]$r.Text.Append($r.B, 0, $n); $idle.Restart(); $r.T = $r.S.ReadAsync($r.B, 0, 65536) }
+            }
+        }
+        if ($p.HasExited) {
+            if (-not $gone.IsRunning) { $gone.Start() }
+            if (($rd[0].End -and $rd[1].End) -or $idle.ElapsedMilliseconds -gt 2000 -or $gone.ElapsedMilliseconds -gt $(if ($late) { 500 } else { 10000 })) { break }
+            Start-Sleep -Milliseconds 15
+        }
+        else { $idle.Restart(); [void]$p.WaitForExit(25) }
         if ($script:PumpUi) { & $script:PumpUi }
         # a long online action keeps its online mark fresh: other dvcl do not pause sync under it
         if ($beat.ElapsedMilliseconds -gt 60000) { $beat.Restart(); Touch-OnlineMark }
-        if ($timeoutSec -gt 0 -and $tw.Elapsed.TotalSeconds -gt $timeoutSec) { $late = $true; try { $p.Kill() } catch {}; break }
+        if ($timeoutSec -gt 0 -and -not $late -and $tw.Elapsed.TotalSeconds -gt $timeoutSec -and -not $p.HasExited) { $late = $true; try { $p.Kill() } catch {}; if (-not $p.WaitForExit(5000)) { break } }
     }
-    if ($late) { [void]$p.WaitForExit(5000) } else { $p.WaitForExit() }
     $lines = New-Object System.Collections.ArrayList
-    foreach ($t in @($o.Result, $e.Result)) {
+    foreach ($t in @($rd[0].Text.ToString(), $rd[1].Text.ToString())) {
         if (-not $t) { continue }
         $ls = $t -split "`r?`n"; if ($ls.Count -and $ls[-1] -eq '') { $ls = @($ls | Select-Object -SkipLast 1) }
         foreach ($l in $ls) { [void]$lines.Add([string]$l) }
@@ -258,15 +272,19 @@ function Get-Pending([bool]$wait = $true) {
 
 function Read-Status($r) {
     if ($r.Code -ne 0) { Fail ("dv status failed (exit " + $r.Code + "). Is Diversion Desktop running? " + ($r.Lines -join ' ')) }
-    $branch = ''; $commit = ''; $paused = $false
+    $branch = ''; $commit = ''; $paused = $false; $wsId = ''; $repo = ''
     foreach ($l in $r.Lines) {
         if ($l -match '^On branch (\S+)') { $branch = $Matches[1] }
         if ($l -match 'over commit (\S+)') { $commit = $Matches[1] }
         # header lines only (file entries are indented): "... paused ..." = sync off
         if ($l -notmatch '^\s' -and $l -match 'paus') { $paused = $true }
-        if ($l -match 'Working in workspace (.+?)\s*\(dv\.ws\.') { Save-WsName $Matches[1].Trim() }
+        if ($l -match 'Working in workspace (.+?)\s*\((dv\.ws\.[^)\s]+)') { $wsId = $Matches[2]; Save-WsName $Matches[1].Trim() }
+        if ($l -match '^In repo (\S+)') { $repo = $Matches[1] }
     }
-    return [pscustomobject]@{ Files = (Expand-DeletedFolders (Expand-NewFolders (Parse-Status $r.Lines))); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy }
+    if ($wsId -or $repo) { Save-WsIdentity $wsId $repo }
+    if ($commit) { $script:LastCommit = $commit }
+    $script:LastPaused = $paused
+    return [pscustomobject]@{ Files = (Expand-DeletedFolders (Expand-NewFolders (Parse-Status $r.Lines))); Branch = $branch; Commit = $commit; Paused = $paused; Syncing = [bool]$r.SyncBusy; Upload = [string]$r.Upload }
 }
 
 # Diversion lists a new folder as one entry. dvcl works with files only: a changelist never holds a
@@ -1711,6 +1729,8 @@ function Write-PendingFile($pending) {
             [void]$sb.Append((Kind-Letter $p.Kind) + "`t" + $p.Path + "`t" + $cl + "`n")
         }
         $text = $sb.ToString()
+        # this workspace's card in the shared folder, when one is picked (other workspaces)
+        try { [void](Write-ShareCard $pending $text) } catch {}
         if ($text -eq $script:PendingFileText) { return }
         $f = Dvcl-File 'pending.tsv'; $tmp = $f + '.tmp'
         [System.IO.File]::WriteAllText($tmp, $text, $script:Utf8)
@@ -1719,6 +1739,21 @@ function Write-PendingFile($pending) {
     } catch { Write-Log ('pending.tsv not written: ' + $_.Exception.Message) }
 }
 
+# The last whole pending list, from pending.tsv (kind, path)
+function Read-PendingFile {
+    $res = New-Object System.Collections.ArrayList
+    try {
+        $f = Dvcl-File 'pending.tsv'
+        if (Test-Path -LiteralPath $f) { foreach ($l in [System.IO.File]::ReadAllLines($f)) { $x = $l.Split("`t"); if ($x.Count -ge 2 -and -not $l.StartsWith('#')) { [void]$res.Add([pscustomobject]@{ Index = $res.Count + 1; Kind = $x[0]; Path = $x[1]; Old = $null }) } } }
+    } catch {}
+    $res.ToArray()   # streamed
+}
+# While Diversion is still syncing, dv status lists nothing (or a part) until it is done: the list from
+# before is kept then. Returns the list to use.
+function Keep-List($files, $before, [bool]$syncing) {
+    if ($syncing -and @($before).Count -gt @($files).Count) { return ,@($before) }
+    return ,@($files)
+}
 function Test-OfflineFlag { return (Test-Path -LiteralPath (Dvcl-File 'offline.flag')) }
 
 # ---------------------------------------------------------------- stay offline (safety)
@@ -2509,4 +2544,296 @@ function Read-DvShelfCache {
         $fl = Read-ShelfFiles $x[1]
         [pscustomobject]@{ Name = $x[0]; Id = $x[1]; Created = $(if ($x.Count -gt 2) { $x[2] } else { '' }); Local = $false; Count = $(if ($null -ne $fl) { @($fl).Count } else { -1 }); Cl = ''; Files = $(if ($null -ne $fl) { @($fl) } else { @() }) }
     }
+}
+
+# ---------------------------------------------------------------- other workspaces (a shared folder)
+# Diversion lists the workspaces of a repository (dv workspace: name, branch) but not another
+# workspace's commit or pending files, and dvcl changelists live in each workspace's .dvcl. So each
+# dvcl keeps a small card of its workspace in a folder the user picks, synced between their computers
+# (Google Drive, OneDrive, Dropbox, a network share): <folder>\<repository>\<workspace id>.json with
+# the branch, the commit, sync on/off, the pending files of default and of each changelist. Rewritten
+# when one of these changes, otherwise at most every 5 minutes (it says the workspace is still looked
+# at). Nothing is written anywhere until a folder is picked (dvcl share <folder>, or the window).
+$script:ShareOff = $false          # selftest, window self-check: no card written
+$script:ShareSig = ''; $script:ShareAt = $null; $script:ShareWarned = $false; $script:ShareWait = $null
+$script:ShareMaxFiles = 1500       # files listed per changelist on a card (the counts stay whole)
+$script:WsId = $null; $script:RepoName = $null; $script:LastCommit = ''; $script:LastPaused = $false
+$script:WsPalette = @('#3B8EEA', '#3FB950', '#D29922', '#A371F7', '#2AA198', '#F778BA', '#E3742F', '#8FA3BF')   # no red: it reads as an error
+
+function Share-SettingFile {
+    $base = $env:APPDATA; if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
+    return [System.IO.Path]::Combine($base, 'dvcl', 'share-folder.txt')
+}
+# The shared folder ('' = none): one per Windows user, the same for all workspaces (DVCL_SHARE: tests)
+function Share-Dir {
+    if ($env:DVCL_SHARE) { return [string]$env:DVCL_SHARE }
+    try { $f = Share-SettingFile; if (Test-Path -LiteralPath $f) { return ([System.IO.File]::ReadAllText($f)).Trim() } } catch {}
+    return ''
+}
+function Set-ShareDir([string]$dir) {
+    $f = Share-SettingFile
+    $d = Split-Path -Parent $f
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    $dir = ([string]$dir).Trim().TrimEnd('\'); if ($dir -match '^[A-Za-z]:$') { $dir += '\' }
+    [System.IO.File]::WriteAllText($f, $dir, $script:Utf8)
+    $script:ShareSig = ''; $script:ShareAt = $null; $script:ShareWait = $null
+}
+# The shared folder is there. One that is not (sync tool stopped, a network share that does not answer)
+# is asked again after 5 minutes only, and never made again in its place.
+function Share-Ready {
+    $d = Share-Dir; if (-not $d) { return $false }
+    if ($script:ShareWait -and [DateTime]::UtcNow -lt $script:ShareWait) { return $false }
+    if ([System.IO.Directory]::Exists($d)) { $script:ShareWait = $null; return $true }
+    $script:ShareWait = [DateTime]::UtcNow.AddMinutes(5)
+    Write-Log ('share: the folder is not there now: ' + $d)
+    return $false
+}
+
+# This workspace's id and its repository's name (dv status), kept in .dvcl\workspace-id.txt for offline
+function Ws-Identity {
+    if ($null -eq $script:WsId) {
+        $script:WsId = ''; $script:RepoName = ''
+        try { $f = Dvcl-File 'workspace-id.txt'; if (Test-Path -LiteralPath $f) { $x = ([System.IO.File]::ReadAllText($f)).Trim().Split("`t"); $script:WsId = [string]$x[0]; if ($x.Count -gt 1) { $script:RepoName = [string]$x[1] } } } catch {}
+    }
+    return [pscustomobject]@{ Id = [string]$script:WsId; Repo = [string]$script:RepoName }
+}
+function Ws-Id { return (Ws-Identity).Id }
+function Save-WsIdentity([string]$id, [string]$repo) {
+    if (-not $script:Root) { return }
+    $cur = Ws-Identity
+    if ((-not $id -or $id -eq $cur.Id) -and (-not $repo -or $repo -eq $cur.Repo)) { return }
+    if ($id) { $script:WsId = $id }
+    if ($repo) { $script:RepoName = $repo }
+    try { [System.IO.File]::WriteAllText((Dvcl-File 'workspace-id.txt'), ([string]$script:WsId + "`t" + [string]$script:RepoName), $script:Utf8) } catch {}
+}
+function Dvcl-Version {
+    if ($null -eq $script:DvclVersion) { $script:DvclVersion = ''; try { $script:DvclVersion = ([System.IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'VERSION'))).Trim() } catch {} }
+    return $script:DvclVersion
+}
+
+function Share-RepoFolder { $r = (Ws-Identity).Repo; if (-not $r) { $r = 'repository' }; return ($r -replace '[\\/:*?"<>|]', '_') }
+# This workspace's card ('' = no shared folder, or the workspace id is not known yet)
+function Share-File {
+    $d = Share-Dir; $id = Ws-Id
+    if (-not $d -or -not $id) { return '' }
+    return [System.IO.Path]::Combine($d, (Share-RepoFolder), ($id + '.json'))
+}
+function Share-Lines($items) {
+    $l = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($items)) { if ($l.Count -ge $script:ShareMaxFiles) { break }; $l.Add((Kind-Letter ([string]$p.Kind)) + ' ' + [string]$p.Path) }
+    return ,$l.ToArray()
+}
+# The card of this workspace: branch, commit, sync on/off, default and each changelist with its pending files
+function Share-Card($pending, [string]$branch, [string]$commit, [bool]$online) {
+    $own = @{}
+    foreach ($c in @($script:CLs)) { foreach ($f in @($c.files)) { $own[([string]$f).ToLowerInvariant()] = [int]$c.id } }
+    $by = @{}; $def = New-Object System.Collections.ArrayList; $n = 0
+    foreach ($p in @($pending)) {
+        if (-not $p -or -not $p.Path) { continue }
+        $n++
+        $k = ([string]$p.Path).ToLowerInvariant()
+        if ($own.ContainsKey($k)) { $id = $own[$k]; if (-not $by.ContainsKey($id)) { $by[$id] = New-Object System.Collections.ArrayList }; [void]$by[$id].Add($p) }
+        else { [void]$def.Add($p) }
+    }
+    $cls = New-Object System.Collections.ArrayList
+    foreach ($c in @($script:CLs)) {
+        $it = @(); if ($by.ContainsKey([int]$c.id)) { $it = @($by[[int]$c.id]) }
+        $d = ((([string]$c.desc) -split "`n")[0]).Trim(); if ($d.Length -gt 200) { $d = $d.Substring(0, 200) }
+        [void]$cls.Add([ordered]@{ id = [int]$c.id; name = [string]$c.name; desc = $d; branch = [string]$c.branch; n = $it.Count; files = (Share-Lines $it) })
+    }
+    $idn = Ws-Identity
+    return [ordered]@{ v = 1; repo = $idn.Repo; ws = (Ws-Name); wsId = $idn.Id; branch = $branch; commit = $commit; sync = $(if ($online) { 'on' } else { 'off' }); n = $n
+        def = [ordered]@{ n = $def.Count; files = (Share-Lines $def) }; cls = $cls.ToArray(); dvcl = (Dvcl-Version); h = ''; at = '' }
+}
+# The pending list as pending.tsv has it (kind, path, changelist): what a card is rewritten for
+function Pending-Text($pending) {
+    $own = @{}
+    foreach ($c in $script:CLs) { foreach ($f in $c.files) { $own[[string]$f.ToLowerInvariant()] = '#' + $c.id + ' ' + $c.name } }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("#dvcl-pending1`n")
+    foreach ($p in @($pending)) {
+        if (-not $p -or -not $p.Path) { continue }
+        $cl = $own[[string]$p.Path.ToLowerInvariant()]; if (-not $cl) { $cl = 'default' }
+        [void]$sb.Append((Kind-Letter $p.Kind) + "`t" + $p.Path + "`t" + $cl + "`n")
+    }
+    return $sb.ToString()
+}
+function Text-Hash([string]$t) {
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try { return (-join @($sha.ComputeHash($script:Utf8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+function Card-Time($v) {
+    if (-not $v) { return $null }
+    if ($v -is [datetime]) { return $v.ToUniversalTime() }
+    try { return [DateTime]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return $null }
+}
+# Writes this workspace's card when something on it changed, else at most every 5 minutes. $sig: the
+# pending list as Pending-Text gives it ('' = made here). $true when written.
+function Write-ShareCard($pending, [string]$sig = '') {
+    if ($script:ShareOff) { return $false }
+    $f = Share-File; if (-not $f -or -not (Share-Ready)) { return $false }
+    $branch = Current-Branch
+    $commit = [string]$script:LastCommit; if (-not $commit) { try { $commit = [string](Read-LastHead).Commit } catch {} }
+    $online = (-not $script:LastPaused -and -not (Test-OfflineFlag))
+    if (-not $sig) { $sig = Pending-Text $pending }
+    $full = $sig + "`n#" + (@($script:CLs | ForEach-Object { [string]$_.id + '|' + $_.name + '|' + $_.desc + '|' + $_.branch }) -join "`n") + "`n#" + $branch + '|' + $commit + '|' + $online + '|' + $f
+    $now = [DateTime]::UtcNow
+    if ($full -eq $script:ShareSig -and $script:ShareAt -and ($now - $script:ShareAt).TotalMinutes -lt 5) { return $false }
+    try {
+        $h = Text-Hash $full
+        # the same card written a moment ago (another dvcl of this workspace: window, command line): kept
+        if (Test-Path -LiteralPath $f) {
+            $old = [System.IO.File]::ReadAllText($f)
+            $mh = [regex]::Match($old, '"h"\s*:\s*"([0-9a-f]+)"'); $ma = [regex]::Match($old, '"at"\s*:\s*"([^"]+)"')
+            if ($mh.Success -and $mh.Groups[1].Value -eq $h -and $ma.Success) {
+                $oat = Card-Time $ma.Groups[1].Value
+                if ($oat -and ($now - $oat).TotalMinutes -lt 5) { $script:ShareSig = $full; $script:ShareAt = $oat; return $false }
+            }
+        }
+        $card = Share-Card $pending $branch $commit $online
+        $card['h'] = $h; $card['at'] = $now.ToString('o')
+        $dir = Split-Path -Parent $f
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [System.IO.File]::WriteAllText($f, (ConvertTo-Json -InputObject $card -Depth 6 -Compress), $script:Utf8)
+        $script:ShareSig = $full; $script:ShareAt = $now; $script:ShareWarned = $false
+        return $true
+    } catch {
+        if (-not $script:ShareWarned) { $script:ShareWarned = $true; Write-Log ('share: card not written (' + $f + '): ' + $_.Exception.Message) }
+        return $false
+    }
+}
+# The other workspaces' cards in the shared folder (this repository). Left out: this workspace's own,
+# a copy made by the sync tool ("dv.ws.x (1).json"), a file that does not read.
+function Read-ShareCards {
+    if (-not (Share-Ready)) { return @() }
+    $dir = [System.IO.Path]::Combine((Share-Dir), (Share-RepoFolder))
+    if (-not (Test-Path -LiteralPath $dir)) { return @() }
+    $me = Ws-Id; $res = New-Object System.Collections.ArrayList
+    foreach ($fi in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        if ($fi.Name -notmatch '^(dv\.ws\.[^\s()]+)\.json$') { continue }
+        if ($me -and $Matches[1] -ieq $me) { continue }
+        try { $c = [System.IO.File]::ReadAllText($fi.FullName) | ConvertFrom-Json; if ($c -and $c.v -and $c.wsId) { [void]$res.Add($c) } } catch {}
+    }
+    $res.ToArray()   # streamed: @(Read-ShareCards)
+}
+
+# One color per workspace, the same on every computer: the one chosen for it (colors.json in the shared
+# folder, set from the window), else one of 8 picked from its id, never twice while one is free
+function Ws-Colors([string[]]$ids, $chosen) {
+    $map = @{}; $used = @{}
+    $all = @(@($ids) | Where-Object { $_ } | Sort-Object -Unique)
+    foreach ($id in $all) { if ($chosen -and $chosen.ContainsKey($id) -and $chosen[$id]) { $map[$id] = ([string]$chosen[$id]).ToUpperInvariant(); $used[$map[$id]] = $true } }
+    $np = $script:WsPalette.Count
+    foreach ($id in $all) {
+        if ($map.ContainsKey($id)) { continue }
+        $h = 0; foreach ($ch in $id.ToCharArray()) { $h = ($h * 31 + [int]$ch) % 1000003 }
+        $pick = $script:WsPalette[$h % $np]
+        for ($k = 0; $k -lt $np; $k++) { $c = $script:WsPalette[($h + $k) % $np]; if (-not $used.ContainsKey($c)) { $pick = $c; break } }
+        $map[$id] = $pick; $used[$pick] = $true
+    }
+    return $map
+}
+# What you chose for a workspace, kept in the shared folder (the same on all your computers):
+# colors.json (id -> "#RRGGBB"), names.json (id -> the name shown, "Laptop")
+function WsNotes-File([string]$what) { $d = Share-Dir; if (-not (Share-Ready)) { return '' }; return [System.IO.Path]::Combine($d, (Share-RepoFolder), ($what + '.json')) }
+function Read-WsNotes([string]$what) {
+    $m = @{}; $f = WsNotes-File $what
+    try { if ($f -and (Test-Path -LiteralPath $f)) { $j = [System.IO.File]::ReadAllText($f) | ConvertFrom-Json; foreach ($p in @($j.PSObject.Properties)) { $v = ([string]$p.Value).Trim(); if ($v) { $m[$p.Name] = $v } } } } catch {}
+    return $m
+}
+function Save-WsNote([string]$what, [string]$id, [string]$value) {
+    $f = WsNotes-File $what; if (-not $f -or -not $id) { return }
+    $m = Read-WsNotes $what
+    if ($value.Trim()) { $m[$id] = $value.Trim() } else { $m.Remove($id) }
+    $o = [ordered]@{}; foreach ($k in @($m.Keys | Sort-Object)) { $o[$k] = $m[$k] }
+    $dir = Split-Path -Parent $f; if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [System.IO.File]::WriteAllText($f, (ConvertTo-Json -InputObject $o -Compress), $script:Utf8)
+}
+function Read-WsColors {
+    $m = Read-WsNotes 'colors'
+    foreach ($k in @($m.Keys)) { if ($m[$k] -match '^#[0-9A-Fa-f]{6}$') { $m[$k] = $m[$k].ToUpperInvariant() } else { $m.Remove($k) } }
+    return $m
+}
+
+# Branch heads, when dv branch lists them ("commit dv.commit.N" under a branch line)
+function Parse-BranchHeads([string[]]$lines) {
+    $m = @{}; $cur = ''
+    foreach ($l in @($lines)) {
+        if ([string]$l -match '^\W*branch\s+(\S+)') { $cur = $Matches[1]; continue }
+        if ($cur -and -not $m.ContainsKey($cur) -and [string]$l -match '^\s*(?:commit|head)\b\D*(dv\.commit\.\d+)') { $m[$cur] = $Matches[1] }
+    }
+    return $m
+}
+# What Diversion says of the repository's workspaces: dv workspace, dv branch, dv log (this branch). A dv
+# that does not answer within a minute is stopped (it can hang for minutes): the cards are shown then.
+function Get-WorkspaceData {
+    $wl = @(Parse-Workspaces (Invoke-Dv @('workspace') $true $true 60).Lines)
+    $bl = @((Invoke-Dv @('branch') $true $true 60).Lines)
+    $lg = @(Parse-Log (Invoke-Dv @('log', '-n', '300') $true $true 60).Lines)
+    return [pscustomobject]@{ List = $wl; Ids = (Parse-BranchIds $bl); Heads = (Parse-BranchHeads $bl); Log = $lg }
+}
+# One row per workspace of the repository: this one, those with a card, the rest. $list: Parse-Workspaces;
+# $ids: branch id -> name; $heads: branch -> head commit; $commits: this branch's commits, newest first;
+# $mine: this workspace's card (Share-Card); $cards: the others' (Read-ShareCards); $chosen: Read-WsColors;
+# $names: Read-WsNotes 'names'. Short: the name you gave it, else its computer ("Town @ PC2" -> "PC2").
+# Behind: the commits of this branch newer than a workspace's commit (More: at least that many); on
+# another branch only whether its head is newer (-1).
+function Workspace-Rows($list, $ids, $heads, $commits, $mine, $cards, [string]$current, $chosen, $names) {
+    $card = @{}; foreach ($c in @($cards)) { if ($c -and $c.wsId) { $card[[string]$c.wsId] = $c } }
+    $meId = ''; if ($mine) { $meId = [string]$mine.wsId; if (-not $meId) { $meId = '(this)' }; $card[$meId] = $mine }
+    $order = New-Object System.Collections.ArrayList; $from = @{}
+    foreach ($w in @($list)) { if ($w -and $w.Id -and -not $from.ContainsKey([string]$w.Id)) { $from[[string]$w.Id] = $w; [void]$order.Add([string]$w.Id) } }
+    foreach ($k in @($card.Keys)) { if (-not $from.ContainsKey([string]$k)) { $from[[string]$k] = $null; [void]$order.Add([string]$k) } }
+    $colors = Ws-Colors @($order) $chosen
+    $lg = @($commits); $oldest = 0; if ($lg.Count) { $oldest = [int]$lg[$lg.Count - 1].Num }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($id in $order) {
+        $w = $from[$id]; $c = $null; if ($card.ContainsKey($id)) { $c = $card[$id] }
+        $name = $id; if ($c -and $c.ws) { $name = [string]$c.ws } elseif ($w) { $name = [string]$w.Name }
+        $lab = ''; if ($names -and $names.ContainsKey($id)) { $lab = [string]$names[$id] }
+        $short = $lab; if (-not $short) { $short = $name; $at2 = $name.LastIndexOf(' @ '); if ($at2 -gt 0 -and $at2 + 3 -lt $name.Length) { $short = $name.Substring($at2 + 3) } }
+        $br = ''
+        if ($w -and $w.BranchId -and $ids -and $ids.ContainsKey([string]$w.BranchId)) { $br = [string]$ids[[string]$w.BranchId] } elseif ($c) { $br = [string]$c.branch }
+        $commit = ''; if ($c) { $commit = [string]$c.commit }
+        $behind = $null; $more = $false; $n = Commit-Num $commit
+        if ($n -gt 0 -and $br) {
+            if ($current -and $br -ieq $current -and $lg.Count) { $behind = @($lg | Where-Object { [int]$_.Num -gt $n }).Count; $more = ($behind -eq $lg.Count -and $n -lt $oldest - 1) }
+            elseif ($heads -and $heads.ContainsKey($br)) { $behind = $(if ((Commit-Num ([string]$heads[$br])) -gt $n) { -1 } else { 0 }) }
+        }
+        $cls = @(); $def = 0; $tot = -1; $sync = ''; $at = $null
+        if ($c) {
+            $cls = @(@($c.cls) | Where-Object { $_ -and [int]$_.n -gt 0 })
+            if ($c.def) { $def = [int]$c.def.n }
+            $tot = [int]$c.n; $sync = [string]$c.sync; $at = Card-Time $c.at
+        }
+        [void]$rows.Add([pscustomobject]@{ Id = $id; Name = $name; Label = $lab; Short = $short; This = ($id -eq $meId); Branch = $br; Commit = $commit; Behind = $behind; More = $more; Known = ($null -ne $c); Card = $c; N = $tot; Default = $def; Cls = $cls; Sync = $sync; At = $at; Color = [string]$colors[$id] })
+    }
+    @($rows | Sort-Object @{ Expression = { -not $_.This } }, @{ Expression = { -not $_.Known } }, @{ Expression = { $_.Short } })   # streamed
+}
+# "Laptop  (Town @ PC2)", or the name alone
+function Ws-FullName($r) {
+    if ($r.Label) { return ($r.Label + '  (' + $r.Name + ')') }
+    return [string]$r.Name
+}
+function Ws-PositionText($r) {
+    if ($null -eq $r.Behind) { return '' }
+    if ($r.Behind -eq 0) { return 'up to date' }
+    if ($r.Behind -lt 0) { return 'behind its branch' }
+    return ([string]$r.Behind + $(if ($r.More) { '+' } else { '' }) + ' behind')
+}
+function Ws-PendingText($r) {
+    if (-not $r.Known) { return 'unknown: no dvcl seen there' }
+    if ($r.N -le 0) { return 'nothing pending' }
+    $parts = New-Object System.Collections.ArrayList
+    if ($r.Default -gt 0) { [void]$parts.Add('default ' + $r.Default) }
+    foreach ($c in @($r.Cls)) { [void]$parts.Add('#' + $c.id + ' ' + $c.n) }
+    return ([string]$r.N + ' file' + $(if ($r.N -ne 1) { 's' } else { '' }) + ': ' + ($parts -join ', '))
+}
+function Ws-SeenText($at) {
+    if (-not $at) { return '' }
+    $m = ([DateTime]::UtcNow - [datetime]$at).TotalMinutes
+    if ($m -lt 2) { return 'now' }
+    if ($m -lt 60) { return ([string][Math]::Floor($m) + ' min ago') }
+    if ($m -lt 2880) { return ([string][Math]::Floor($m / 60) + ' h ago') }
+    return ([string][Math]::Floor($m / 1440) + ' days ago')
 }

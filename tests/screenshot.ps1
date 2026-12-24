@@ -1,6 +1,7 @@
 # tests/screenshot.ps1 - README screenshot: builds a fake offline workspace "MyGame" (no Diversion call,
 # nothing personal), opens dvcl on it, saves docs\screenshot.png. Your settings and repos are not touched.
-param([string]$Base = (Join-Path $env:PUBLIC 'dvcl-demo'))
+# -PadShot <png>: also a picture with the Workspaces panel in front.
+param([string]$Base = (Join-Path $env:PUBLIC 'dvcl-demo'), [string]$PadShot = '')
 $ErrorActionPreference = 'Stop'
 $tool = Split-Path -Parent $PSScriptRoot
 . (Join-Path $tool 'src\DvclCore.ps1')
@@ -19,6 +20,8 @@ $paths = [string[]]@($snap.Keys | ForEach-Object { if ($snap[$_] -eq 'D') { $_ +
 [Array]::Sort($paths, [StringComparer]::Ordinal)
 Write-Baseline @() 'dv.commit.12'
 Save-LastHead 'main' 'dv.commit.12'
+[System.IO.File]::WriteAllText((Dvcl-File 'workspace-name.txt'), 'Town @ STUDIO')
+[System.IO.File]::WriteAllText((Dvcl-File 'workspace-id.txt'), "dv.ws.1`tMyGame")
 Save-DepotCache 'dv.commit.12' $paths
 Set-OfflineFlag $true
 Start-Sleep -Milliseconds 1200
@@ -30,6 +33,7 @@ $c = New-CL 'town_blockout' 'town blockout'
 Move-ToCL 'town_blockout' @($pend | Where-Object { $_.Path -like '*Town*' -or $_.Path -like '*Fence*' })
 $out = Join-Path $tool 'docs\screenshot.png'
 & powershell -NoProfile -ExecutionPolicy Bypass -STA -File (Join-Path $tool 'src\dvcl-gui.ps1') $root -Shot $out
+if ($PadShot) { $env:DVCL_SHOT_PAD = 'workspaces'; & powershell -NoProfile -ExecutionPolicy Bypass -STA -File (Join-Path $tool 'src\dvcl-gui.ps1') $root -Shot $PadShot; Remove-Item env:DVCL_SHOT_PAD }
 # window self-check on this demo too (it has pending files: selection tests run) -> tests\gui-selfcheck-demo.txt
 & powershell -NoProfile -ExecutionPolicy Bypass -STA -File (Join-Path $tool 'src\dvcl-gui.ps1') $root -SelfCheck
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gui-selfcheck.txt') -Destination (Join-Path $PSScriptRoot 'gui-selfcheck-demo.txt') -Force

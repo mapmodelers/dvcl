@@ -228,7 +228,7 @@ function Show-History([string]$rel) {
 }
 
 # A panel came on screen: load it if needed
-$script:OnPadShown = { param($id) if ($id -eq 'submitted' -or $id -eq 'history') { Load-Commits $id } elseif ($id -eq 'branches') { Start-BranchesAsync } }
+$script:OnPadShown = { param($id) if ($id -eq 'submitted' -or $id -eq 'history') { Load-Commits $id } elseif ($id -eq 'branches') { Start-BranchesAsync } elseif ($id -eq 'workspaces') { Ws-Refresh $false } }
 
 # After each status read: a new workspace commit (get latest, submit) reloads the panels on
 # screen (the others on their next showing); otherwise only first loads and recolor.

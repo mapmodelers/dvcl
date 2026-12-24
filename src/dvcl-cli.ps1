@@ -66,6 +66,11 @@ Run inside a Diversion workspace (any subfolder).
                                 into job001 when that branch exists); --delete: delete it once merged;
                                 conflicts in the Diversion app
   dvcl merge-preview <branch>   open Diversion's merge preview in the browser
+  dvcl workspaces [-v]          your workspaces of this repository: branch, commit, how far behind, pending
+                                files per changelist (the others' from the shared folder); -v: the files
+  dvcl workspaces name <ws> <name>  the name shown for a workspace (- : as in Diversion)
+  dvcl share [<folder>|off]     the folder synced between your computers (Google Drive, OneDrive, Dropbox,
+                                a network share) where each dvcl keeps its workspace's card; off: stop
   dvcl sync on|off              go online (resume sync) / offline (pause sync). Offline, dvcl finds
                                 your changes by scanning the folder; shelve makes a local copy
   dvcl safety on|off            stay offline (default on): sync is on only during an action, never left
@@ -114,6 +119,7 @@ function Run-SelfTest {
     )
     $script:ok = 0; $script:ko = 0
     $script:CheckOutOfDate = $false   # tested on its own below (it asks dv)
+    $script:ShareOff = $true          # no test writes a card into the user's shared folder
     function T([string]$name, [bool]$cond, [string]$detail = '') {
         if ($cond) { Write-Host ("PASS  " + $name) -ForegroundColor Green; $script:ok++ } else { Write-Host ("FAIL  " + $name + $(if ($detail) { '  :: ' + $detail } else { '' })) -ForegroundColor Red; $script:ko++ }
     }
@@ -163,6 +169,10 @@ function Run-SelfTest {
         $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
         $pe = Invoke-Pumped $cmdExe @('/c', 'echo', 'pumped') $env:TEMP; $px = Invoke-Pumped $cmdExe @('/c', 'exit', '3') $env:TEMP
         T "pumped run: output and exit code" (@($pe.Lines).Count -eq 1 -and $pe.Lines[0] -eq 'pumped' -and $pe.Code -eq 0 -and $px.Code -eq 3)
+        # a program it started keeps the output open (Diversion's agent does): the run ends all the same
+        $psw = [Diagnostics.Stopwatch]::StartNew(); $ph = Invoke-Pumped $cmdExe @('/c', 'echo held& start /b waitfor /t 9 dvclselftest') $env:TEMP; $pt = $psw.ElapsedMilliseconds
+        $psw.Restart(); $pl = Invoke-Pumped $cmdExe @('/c', 'ping -n 12 127.0.0.1') $env:TEMP 2; $pt2 = $psw.ElapsedMilliseconds
+        T "pumped run: ends when the program has ended, whatever it left running; stopped at its time limit" ($pt -lt 7000 -and @($ph.Lines)[0] -like 'held*' -and $pl.Code -eq 124 -and $pt2 -lt 9000) ("held $pt ms '" + @($ph.Lines)[0] + "' limit $pt2 ms code " + $pl.Code)
         $cb = @(Split-CmdLine 'a "D:\x y\\" b\"c')
         T "args: Windows backslash rules" ($cb[1] -eq 'D:\x y\' -and $cb[2] -eq 'b"c')
         $fr = Finish-Dv @('status') (@('Sync in progress {{spinner}}') + $sample) 0 $true $false 5
@@ -540,6 +550,51 @@ function Run-SelfTest {
             $script:Root = $saveRoot
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
         }
+        # ---- other workspaces: the card in the shared folder, the others' cards, rows, colors
+        $shKeep = @($env:DVCL_SHARE, $script:WsId, $script:RepoName, $script:WsName, $script:ShareSig, $script:ShareAt, $script:CLs, $script:Branch, $script:LastCommit, $script:LastPaused, $script:ShareOff)
+        $shTmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'dvcl_share_' + [guid]::NewGuid().ToString('N'))
+        try {
+            $env:DVCL_SHARE = $shTmp; $script:ShareWait = $null; $wg = Share-Ready; $script:ShareWait = $null; [void][System.IO.Directory]::CreateDirectory($shTmp)
+            $script:ShareOff = $false; $script:WsId = 'dv.ws.a1'; $script:RepoName = 'Town'; $script:WsName = 'Town @ PC1'
+            $script:ShareSig = ''; $script:ShareAt = $null; $script:Branch = 'main'; $script:LastCommit = 'dv.commit.9'; $script:LastPaused = $false
+            $fl = New-Object System.Collections.ArrayList; [void]$fl.Add('Game/B.uasset'); [void]$fl.Add('Game/Gone.uasset')
+            $script:CLs = New-Object System.Collections.ArrayList
+            [void]$script:CLs.Add([pscustomobject]@{ id = 3; name = 'roof'; desc = "roof tiles`nsecond line"; branch = 'main'; files = $fl })
+            $pd = @([pscustomobject]@{ Kind = 'Modified'; Path = 'Game/A.uasset' }, [pscustomobject]@{ Kind = 'New'; Path = 'Game/B.uasset' })
+            $w1 = Write-ShareCard $pd; $cf = Share-File
+            $j = $(if (Test-Path -LiteralPath $cf) { [System.IO.File]::ReadAllText($cf) | ConvertFrom-Json } else { $null })
+            $w2 = Write-ShareCard $pd
+            $script:ShareSig = ''; $script:ShareAt = $null; $w3 = Write-ShareCard $pd
+            $w4 = Write-ShareCard @($pd[0])
+            T "share: the card has branch, commit, default and each changelist with its pending files" ($w1 -and $j -and $cf -like '*Town*dv.ws.a1.json' -and $j.ws -eq 'Town @ PC1' -and $j.commit -eq 'dv.commit.9' -and $j.sync -eq 'on' -and $j.n -eq 2 -and $j.def.n -eq 1 -and @($j.def.files)[0] -eq 'M Game/A.uasset' -and @($j.cls).Count -eq 1 -and @($j.cls)[0].n -eq 1 -and @(@($j.cls)[0].files)[0] -eq 'A Game/B.uasset' -and @($j.cls)[0].desc -eq 'roof tiles') ([string]$w1 + ' ' + $cf + ' ' + $(if ($j) { $j | ConvertTo-Json -Depth 5 -Compress } else { 'no card' }))
+            T "share: the same is not written again (also by another dvcl of the workspace), a change is; a folder that is not there is left alone" (-not $w2 -and -not $w3 -and $w4 -and -not $wg) ("$w2 $w3 $w4 $wg")
+            $oc = [ordered]@{ v = 1; repo = 'Town'; ws = 'Town @ PC2'; wsId = 'dv.ws.b2'; branch = 'main'; commit = 'dv.commit.7'; sync = 'off'; n = 0; def = [ordered]@{ n = 0; files = @() }; cls = @(); at = [DateTime]::UtcNow.AddMinutes(-30).ToString('o') }
+            $rd = Split-Path -Parent $cf
+            foreach ($nf in 'dv.ws.b2.json', 'dv.ws.b2 (1).json') { [System.IO.File]::WriteAllText([System.IO.Path]::Combine($rd, $nf), (ConvertTo-Json -InputObject $oc -Depth 5 -Compress)) }
+            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($rd, 'dv.ws.c3.json'), '{ not json')
+            $cards = @(Read-ShareCards)
+            T "share: the others' cards read; its own, a sync tool's copy and a broken file left out" ($cards.Count -eq 1 -and [string]$cards[0].wsId -eq 'dv.ws.b2') ([string]$cards.Count)
+            $wl = @(Parse-Workspaces @('workspace Town @ PC1 (dv.ws.a1)', '    branch dv.branch.1', 'workspace Town @ PC2 (dv.ws.b2)', '    branch dv.branch.1', 'workspace Town @ PC3 (dv.ws.c3)', '    branch dv.branch.2'))
+            $lg = @(Parse-Log @('commit dv.commit.9', 'commit dv.commit.8', 'commit dv.commit.7'))
+            $rows = @(Workspace-Rows $wl @{ 'dv.branch.1' = 'main'; 'dv.branch.2' = 'job01' } @{} $lg (Share-Card $pd 'main' 'dv.commit.9' $true) $cards 'main' @{})
+            T "workspaces: one row each, this one first; commits behind counted; without a card its pending is unknown" ($rows.Count -eq 3 -and $rows[0].This -and (Ws-PositionText $rows[0]) -eq 'up to date' -and (Ws-PendingText $rows[0]) -eq '2 files: default 1, #3 1' -and $rows[1].Name -eq 'Town @ PC2' -and (Ws-PositionText $rows[1]) -eq '2 behind' -and (Ws-PendingText $rows[1]) -eq 'nothing pending' -and (Ws-SeenText $rows[1].At) -eq '30 min ago' -and $rows[1].Sync -eq 'off' -and $rows[2].Branch -eq 'job01' -and -not $rows[2].Known -and (Ws-PendingText $rows[2]) -like 'unknown*' -and (Ws-PositionText $rows[2]) -eq '') ((@($rows | ForEach-Object { $_.Name + '|' + $_.This + '|' + (Ws-PositionText $_) + '|' + (Ws-PendingText $_) + '|' + (Ws-SeenText $_.At) })) -join ' ; ')
+            $hd = Parse-BranchHeads @('* branch main (dv.branch.1)', '    commit dv.commit.9', '  branch job01 (dv.branch.2)', '    commit dv.commit.12')
+            $rj = @(Workspace-Rows $wl @{ 'dv.branch.1' = 'main'; 'dv.branch.2' = 'job01' } $hd $lg $null @([pscustomobject]@{ v = 1; ws = 'Town @ PC3'; wsId = 'dv.ws.c3'; branch = 'job01'; commit = 'dv.commit.10'; n = 0; def = $null; cls = @(); at = '' }) 'main' @{})
+            $rj3 = @($rj | Where-Object { $_.Id -eq 'dv.ws.c3' })
+            T "workspaces: on another branch, behind its head or not (dv branch lists the heads)" ($hd['job01'] -eq 'dv.commit.12' -and $rj3.Count -eq 1 -and (Ws-PositionText $rj3[0]) -eq 'behind its branch') ([string]$hd.Count)
+            $k1 = Ws-Colors @('dv.ws.a1', 'dv.ws.b2', 'dv.ws.c3') @{}; $k2 = Ws-Colors @('dv.ws.c3', 'dv.ws.a1', 'dv.ws.b2') @{}
+            Save-WsNote 'colors' 'dv.ws.b2' '#abcdef'; $kc = Read-WsColors; $k3 = Ws-Colors @('dv.ws.a1', 'dv.ws.b2') $kc; Save-WsNote 'colors' 'dv.ws.b2' ''; $kr = Read-WsColors
+            Save-WsNote 'names' 'dv.ws.b2' ' Laptop '; $rn = @(Workspace-Rows $wl @{ 'dv.branch.1' = 'main' } @{} $lg (Share-Card $pd 'main' 'dv.commit.9' $true) $cards 'main' @{} (Read-WsNotes 'names'))
+            T "workspaces: the name you give one is shown (kept in the shared folder), else its computer" ($rn[0].Short -eq 'PC1' -and $rn[1].Short -eq 'Laptop' -and (Ws-FullName $rn[1]) -eq 'Laptop  (Town @ PC2)' -and (Ws-FullName $rn[0]) -eq 'Town @ PC1') ((@($rn | ForEach-Object { $_.Short }) -join ','))
+            T "workspaces: a color each, the same in any order, never twice; a chosen one kept in the shared folder until reset" ($k1['dv.ws.a1'] -eq $k2['dv.ws.a1'] -and $k1['dv.ws.b2'] -eq $k2['dv.ws.b2'] -and @($k1.Values | Sort-Object -Unique).Count -eq 3 -and $k3['dv.ws.b2'] -eq '#ABCDEF' -and -not $kr.ContainsKey('dv.ws.b2')) ((@($k1.Values) -join ',') + ' ' + $k3['dv.ws.b2'])
+            $kl = @((Keep-List @() $pd $true).Count, (Keep-List $pd @() $true).Count, (Keep-List @() $pd $false).Count, (Keep-List @($pd[0]) @($pd[1]) $true)[0].Path)
+            T "status: while Diversion is still syncing the list from before stays (it lists nothing until it is done)" (($kl -join ',') -eq '2,2,0,Game/A.uasset') ($kl -join ',')
+            [void](Read-Status ([pscustomobject]@{ Code = 0; Lines = @('In repo Village dv.repo.r1', 'On branch main dv.branch.1', 'Cloud workspace is over commit dv.commit.43', 'Working in workspace Town @ PC9 (dv.ws.z9)', 'Your workspace has no changes.') }))
+            T "status: the workspace id and the repository are read (the card's file and folder)" ((Ws-Id) -eq 'dv.ws.z9' -and (Ws-Identity).Repo -eq 'Village' -and $script:LastCommit -eq 'dv.commit.43') ((Ws-Id) + ' ' + (Ws-Identity).Repo + ' ' + $script:LastCommit)
+        } finally {
+            $env:DVCL_SHARE = $shKeep[0]; $script:WsId = $shKeep[1]; $script:RepoName = $shKeep[2]; $script:WsName = $shKeep[3]; $script:ShareSig = $shKeep[4]; $script:ShareAt = $shKeep[5]; $script:CLs = $shKeep[6]; $script:Branch = $shKeep[7]; $script:LastCommit = $shKeep[8]; $script:LastPaused = $shKeep[9]; $script:ShareOff = $shKeep[10]; $script:ShareWait = $null
+            if (Test-Path -LiteralPath $shTmp) { Remove-Item -LiteralPath $shTmp -Recurse -Force -ErrorAction SilentlyContinue }
+        }
     } finally {
         if (Test-Path $script:Db) { Remove-Item $script:Db -Force }
     }
@@ -714,6 +769,76 @@ try {
             } elseif (-not $st.Syncing) { Save-LastStatus $st.Files }
             Say ("Repo " + $script:Root + "  |  branch " + $st.Branch + "  |  " + $st.Commit + "  |  " + $sync) 'DarkGray'
             Show-List $st.Files
+            if (-not $st.Syncing) { try { [void](Write-ShareCard $st.Files) } catch {} }
+        }
+
+        { $_ -in 'workspaces', 'ws' } {
+            $detail = ($argv -contains '-v')
+            $st = Get-Pending $false; $script:Branch = $st.Branch
+            $off = ($st.Paused -or (Test-OfflineFlag))
+            if ($off) { $st.Files = Get-OfflinePending }
+            elseif ($st.Syncing) { $st.Files = Keep-List $st.Files @(Read-PendingFile) $true; Say 'Diversion is still syncing: the pending files are the last whole list.' 'Yellow' }
+            if ($off -or -not $st.Syncing) { try { [void](Write-ShareCard $st.Files) } catch {} }
+            $wd = Get-WorkspaceData
+            $mine = Share-Card $st.Files $st.Branch $st.Commit (-not $off)
+            $rows = @(Workspace-Rows $wd.List $wd.Ids $wd.Heads $wd.Log $mine @(Read-ShareCards) $st.Branch (Read-WsColors) (Read-WsNotes 'names'))
+            if ($argv.Count -and [string]$argv[0] -ieq 'name') {
+                if ($argv.Count -lt 3) { Fail 'usage: dvcl workspaces name <workspace> <name to show>   (- : as in Diversion)' }
+                if (-not (Share-Ready)) { Fail 'the names are kept in the shared folder: dvcl share <folder> first' }
+                $q = [string]$argv[1]
+                $hit = @($rows | Where-Object { $_.Id -ieq $q -or $_.Short -ieq $q -or $_.Name -ieq $q -or ($q -ieq 'this' -and $_.This) })
+                if ($hit.Count -ne 1) { Fail ("'" + $q + "': " + $hit.Count + ' workspaces. Yours: ' + ((@($rows | ForEach-Object { $_.Short }) -join ', '))) }
+                $nn = ((@($argv | Select-Object -Skip 2)) -join ' ').Trim(); if ($nn -eq '-') { $nn = '' }
+                Save-WsNote 'names' $hit[0].Id $nn
+                Say ($hit[0].Name + ' is shown as ' + $(if ($nn) { $nn } else { 'in Diversion' }) + ' on all your computers.') 'Green'
+                break
+            }
+            $sd = Share-Dir
+            if ($sd) { Say ('Shared folder: ' + [System.IO.Path]::Combine($sd, (Share-RepoFolder))) 'DarkGray' }
+            else { Say "Not shared: dvcl share <folder>, a folder synced between your computers, shows the other workspaces' pending changelists here" 'DarkGray' }
+            foreach ($r in $rows) {
+                $pos = Ws-PositionText $r; $seen = Ws-SeenText $r.At
+                $line = ('{0,-40} {1,-12} {2,-16} {3,-13} {4}' -f ((Ws-FullName $r) + $(if ($r.This) { ' (this)' } else { '' })), $r.Branch, $(if ($r.Commit) { $r.Commit } else { '-' }), $(if ($pos) { $pos } else { '-' }), (Ws-PendingText $r))
+                if (-not $r.This -and $seen) { $line += '   seen ' + $seen }
+                if (-not $r.This -and $r.Sync -eq 'off') { $line += ', sync off' }
+                Say $line $(if ($r.This) { 'Cyan' } else { 'Gray' })
+                if (-not $r.Card) { continue }
+                $groups = New-Object System.Collections.ArrayList
+                if ($r.Default -gt 0) { [void]$groups.Add(@('default', [int]$r.Default, @($r.Card.def.files))) }
+                foreach ($c in @($r.Cls)) { [void]$groups.Add(@(('#' + $c.id + ' ' + $c.name), [int]$c.n, @($c.files))) }
+                foreach ($g in $groups) {
+                    Say ('     ' + $g[0] + '  (' + $g[1] + ')') 'DarkGray'
+                    if ($detail) {
+                        foreach ($l in @($g[2])) { Say ('        ' + $l) 'DarkGray' }
+                        $more = [int]$g[1] - @($g[2]).Count; if ($more -gt 0) { Say ('        ... and ' + $more + ' more') 'DarkGray' }
+                    }
+                }
+            }
+        }
+
+        'share' {
+            if ($argv.Count -eq 0) {
+                $sd = Share-Dir; $sf = Share-File
+                if ($sd) { Say ('Shared folder: ' + $sd + $(if ($sf) { '   (this workspace: ' + $sf + ')' } else { '' })) }
+                else { Say 'Not shared. dvcl share <folder>: a folder synced between your computers (Google Drive, OneDrive, Dropbox, a network share), the same one on each.' }
+                break
+            }
+            if ([string]$argv[0] -ieq 'off') {
+                $sf = Share-File; Set-ShareDir ''
+                Say ('Not shared any more from this computer.' + $(if ($sf -and (Test-Path -LiteralPath $sf)) { ' The last card stays in ' + $sf + ' (delete it there if you want).' } else { '' })) 'Green'
+                break
+            }
+            $dir = [System.IO.Path]::GetFullPath([string]$argv[0])
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                $par = Split-Path -Parent $dir
+                if (-not $par -or -not (Test-Path -LiteralPath $par -PathType Container)) { Fail ('no folder ' + $dir) }
+                New-Item -ItemType Directory -Path $dir | Out-Null
+            }
+            Set-ShareDir $dir
+            $st = Get-Pending $false; $script:Branch = $st.Branch
+            if ($st.Paused -or (Test-OfflineFlag)) { $st.Files = Get-OfflinePending } elseif ($st.Syncing) { $st.Files = Keep-List $st.Files @(Read-PendingFile) $true }
+            [void](Write-ShareCard $st.Files)
+            Say ('Shared folder: ' + (Share-Dir) + '. This workspace: ' + $(if (Share-File) { Share-File } else { 'its card is written once Diversion has answered (dvcl status)' }) + '. Pick the same folder on your other computers.') 'Green'
         }
 
         'new'  {

@@ -15,6 +15,7 @@ Changelists for [Diversion](https://diversion.dev). [Site](https://mapmodelers.g
 - Get latest asks which version wins for files changed both here and on the branch (yours are copied first); a submit never goes over a newer version unseen. [What dvcl does when...](docs/situations.md)
 - Unreal: revert, unshelve and get latest without restarting the editor (dvcl link plugin: Tools > Unreal link, install once).
 - Branches: list, create, switch safely (pending work is never carried over by accident), merge; changelists remember their branch.
+- Workspaces: your other computers' pending changelists, how far behind each workspace is, a color each (through a folder synced between your computers: Google Drive, OneDrive, Dropbox, a network share).
 - Unreal revision control "dvcl": file states in the Content Browser, dvcl changelists in Unreal's Changelists window, Revert and Submit from Unreal, offline, no login (pick dvcl in Revision Control > Connect).
 - Panels you arrange: drag tabs together, to an edge, or out into their own window.
 - Command line: `dvcl help`.
@@ -30,6 +31,6 @@ Uninstall: `uninstall.cmd` (closes dvcl, removes the shortcuts and dvcl.exe, ask
 
 Settings are per Windows user (`%APPDATA%\dvcl`); each workspace keeps its changelists in its own `.dvcl` folder. Update: toolbar Update.
 
-No telemetry: GitHub is contacted only by Update and Report bug. Report bug writes `dvcl-bug-report.txt` on your desktop (dvcl's own log lines; your folders, user name, PC name, e-mail and Diversion ids replaced) and opens a GitHub issue to attach it; review it first.
+No telemetry: GitHub is contacted only by Update and Report bug. If you pick a shared folder (Workspaces), dvcl writes one file about your workspace there: its name, branch, commit, pending files and changelists. Report bug writes `dvcl-bug-report.txt` on your desktop (dvcl's own log lines; your folders, user name, PC name, e-mail and Diversion ids replaced) and opens a GitHub issue to attach it; review it first.
 
 MIT, as is. Not affiliated with or endorsed by Diversion; Diversion is a trademark of its owner.

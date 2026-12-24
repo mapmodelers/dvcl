@@ -2,6 +2,17 @@
 
 Versions follow [semver](https://semver.org). Tags: `vX.Y.Z`.
 
+## 0.42.0 - 2026-12-24
+
+- Workspaces panel: your workspaces of the repository, one row each in its own color: branch, commit, how many commits it is behind, its pending files per changelist, when its dvcl last looked. Below, the changelists with pending files (All / Mine / Others, or the row you select) and their files, read only. Right-click a row: its name and color.
+- The other workspaces' pending changelists come through a folder synced between your computers (Google Drive, OneDrive, Dropbox, a network share): Workspaces > Shared folder..., or `dvcl share <folder>`, the same one on each. Each dvcl keeps one small file there about its own workspace. Diversion itself only gives the other workspaces' name and branch. Off until you pick a folder; `dvcl share off` stops it.
+- Status bar: how far behind its branch your workspace is, and each other workspace in its color (pending files, behind, last seen). Click: the panel.
+- `dvcl workspaces [-v]`: the same on the command line (`-v`: the files); `dvcl workspaces name <workspace> <name>`.
+- While Diversion is syncing (an action of yours, or another dvcl online) the window keeps your changelists on screen: before, the list was empty until the sync was done. The upload's progress is said in the bar.
+- A `dv` command that ends but leaves a program running behind it (Diversion's agent) no longer holds dvcl until that one ends.
+- The window asks Diversion much less while it syncs, and files the ignore rules hide (logs written all day) no longer refresh the list.
+- Fixed: the Update button took git's normal messages for an error and stopped, and could not go over local changes in dvcl's own folder. It now lists those and offers to set them aside (git stash, nothing lost), then updates. When a newer version is already on disk it offers to restart the window.
+
 ## 0.41.1 - 2026-12-24
 
 - Fixed: every submit was refused ("1 file(s) changed on the branch (:  by , )") when nothing on the branch was newer (0.40.0, 0.41.0).
